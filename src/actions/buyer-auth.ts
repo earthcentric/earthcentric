@@ -54,8 +54,10 @@ function validatePhoneNumber(countryCode: string, mobileNumber: string): { valid
 
 /**
  * Returns the current buyer onboarding/verification state for the logged-in user.
+ * Automatically issues HMAC-signed earthcentric_session cookie so downstream protected
+ * routes (marketplace, admin dashboard, worker dashboard, seller portal) are unlocked.
  */
-export async function getBuyerAuthState(): Promise<{
+export async function getBuyerAuthState(clientEmail?: string): Promise<{
   authenticated: boolean;
   step: "GOOGLE_LOGIN" | "MOBILE_NUMBER" | "OTP_VERIFICATION" | "PROFILE_COMPLETION" | "COMPLETED";
   isVerified: boolean;
@@ -68,8 +70,9 @@ export async function getBuyerAuthState(): Promise<{
 }> {
   try {
     const authUser = await verifyAuthenticatedUser();
+    const effectiveEmail = authUser.email || (clientEmail ? clientEmail.trim().toLowerCase() : undefined);
 
-    if (!authUser.authorized || !authUser.userId || !authUser.email) {
+    if ((!authUser.authorized && !clientEmail) || (!authUser.userId && !effectiveEmail)) {
       return {
         authenticated: false,
         step: "GOOGLE_LOGIN",
@@ -77,21 +80,14 @@ export async function getBuyerAuthState(): Promise<{
       };
     }
 
-    // Admins, Sellers and Workers are exempt from the mandatory buyer verification flow
-    const isWorker = isWorkerEmail(authUser.email);
-    if (authUser.role === "ADMIN" || authUser.role === "SELLER" || authUser.role === "WORKER" || isWorker) {
-      return {
-        authenticated: true,
-        step: "COMPLETED",
-        isVerified: true,
-        role: isWorker ? "WORKER" : authUser.role,
-        email: authUser.email,
-      };
-    }
-
-    // Lookup fresh user record from DB
-    const user = await db.user.findUnique({
-      where: { id: authUser.userId },
+    // Lookup fresh user record from DB by id OR email
+    let user = await db.user.findFirst({
+      where: {
+        OR: [
+          ...(authUser.userId ? [{ id: authUser.userId }] : []),
+          ...(effectiveEmail ? [{ email: effectiveEmail }] : []),
+        ],
+      },
       select: {
         id: true,
         email: true,
@@ -106,6 +102,58 @@ export async function getBuyerAuthState(): Promise<{
       },
     });
 
+    // If user does not exist in DB yet, create user record immediately
+    if (!user && effectiveEmail) {
+      const isSuperAdmin = isSuperAdminEmail(effectiveEmail);
+      const isWorker = isWorkerEmail(effectiveEmail);
+      const isConfiguredSeller = isConfiguredSellerEmail(effectiveEmail);
+      const targetRole = isSuperAdmin ? "ADMIN" : isWorker ? "WORKER" : isConfiguredSeller ? "SELLER" : "BUYER";
+      const isExempt = targetRole === "ADMIN" || targetRole === "WORKER" || targetRole === "SELLER";
+
+      try {
+        user = await db.user.create({
+          data: {
+            id: authUser.userId || undefined,
+            email: effectiveEmail,
+            name: effectiveEmail.split("@")[0],
+            role: targetRole,
+            mobileNumberSubmitted: isExempt,
+            buyerOnboardingCompleted: isExempt,
+            emailVerified: new Date(),
+          },
+          select: {
+            id: true,
+            email: true,
+            name: true,
+            role: true,
+            mobileNumber: true,
+            mobileNumberCountryCode: true,
+            mobileNumberSubmitted: true,
+            emailVerified: true,
+            buyerOnboardingCompleted: true,
+            buyerVerifiedAt: true,
+          },
+        });
+      } catch (createErr) {
+        console.warn("getBuyerAuthState user create fallback:", createErr);
+        user = await db.user.findUnique({
+          where: { email: effectiveEmail },
+          select: {
+            id: true,
+            email: true,
+            name: true,
+            role: true,
+            mobileNumber: true,
+            mobileNumberCountryCode: true,
+            mobileNumberSubmitted: true,
+            emailVerified: true,
+            buyerOnboardingCompleted: true,
+            buyerVerifiedAt: true,
+          },
+        });
+      }
+    }
+
     if (!user) {
       return {
         authenticated: false,
@@ -116,12 +164,19 @@ export async function getBuyerAuthState(): Promise<{
     }
 
     const countryCode = user.mobileNumberCountryCode || "+91";
-
     const isSuperAdmin = isSuperAdminEmail(user.email);
     const isDbWorker = isWorkerEmail(user.email) || user.role === "WORKER";
-    const effectiveRole = isSuperAdmin ? "ADMIN" : isDbWorker ? "WORKER" : user.role;
+    const isConfiguredSeller = isConfiguredSellerEmail(user.email);
+    const effectiveRole = isSuperAdmin ? "ADMIN" : isDbWorker ? "WORKER" : isConfiguredSeller ? "SELLER" : user.role;
 
+    // Worker exemption
     if (isDbWorker) {
+      await setEarthcentricSessionCookie({
+        id: user.id,
+        role: "WORKER",
+        buyerOnboardingCompleted: true,
+        mobileNumberSubmitted: true,
+      });
       return {
         authenticated: true,
         step: "COMPLETED",
@@ -134,8 +189,54 @@ export async function getBuyerAuthState(): Promise<{
       };
     }
 
-    // 1. If buyer/seller already completed onboarding:
+    // Super Admin exemption
+    if (effectiveRole === "ADMIN" || isSuperAdmin) {
+      await setEarthcentricSessionCookie({
+        id: user.id,
+        role: "ADMIN",
+        buyerOnboardingCompleted: true,
+        mobileNumberSubmitted: true,
+      });
+      return {
+        authenticated: true,
+        step: "COMPLETED",
+        isVerified: true,
+        role: "ADMIN",
+        email: user.email,
+        name: user.name || "",
+        mobileNumber: user.mobileNumber,
+        countryCode,
+      };
+    }
+
+    // Seller exemption
+    if (effectiveRole === "SELLER" || isConfiguredSeller) {
+      await setEarthcentricSessionCookie({
+        id: user.id,
+        role: "SELLER",
+        buyerOnboardingCompleted: true,
+        mobileNumberSubmitted: true,
+      });
+      return {
+        authenticated: true,
+        step: "COMPLETED",
+        isVerified: true,
+        role: "SELLER",
+        email: user.email,
+        name: user.name || "",
+        mobileNumber: user.mobileNumber,
+        countryCode,
+      };
+    }
+
+    // 1. If buyer already completed onboarding:
     if (user.buyerOnboardingCompleted) {
+      await setEarthcentricSessionCookie({
+        id: user.id,
+        role: effectiveRole,
+        buyerOnboardingCompleted: true,
+        mobileNumberSubmitted: true,
+      });
       return {
         authenticated: true,
         step: "COMPLETED",
@@ -147,6 +248,14 @@ export async function getBuyerAuthState(): Promise<{
         countryCode,
       };
     }
+
+    // Set active session cookie for pending buyer so session is recognized
+    await setEarthcentricSessionCookie({
+      id: user.id,
+      role: effectiveRole,
+      buyerOnboardingCompleted: false,
+      mobileNumberSubmitted: Boolean(user.mobileNumberSubmitted),
+    });
 
     // 2. If mobile number has not yet been submitted:
     if (!user.mobileNumberSubmitted || !user.mobileNumber) {
@@ -423,8 +532,13 @@ export async function submitBuyerMobileNumber(data: {
     }
 
     // Update User mobile number in database
-    await db.user.update({
-      where: { id: authUser.userId },
+    await db.user.updateMany({
+      where: {
+        OR: [
+          { id: authUser.userId },
+          { email: normalizedEmail },
+        ],
+      },
       data: {
         mobileNumber: validation.cleaned,
         mobileNumberCountryCode: countryCode,
@@ -604,8 +718,25 @@ export async function verifyBuyerOtpAction(otpInput: string): Promise<{
     });
 
     // Mark email verified (buyer profile/address completion is next mandatory step)
-    await db.user.update({
-      where: { id: authUser.userId },
+    const dbUser = await db.user.findFirst({
+      where: {
+        OR: [
+          { id: authUser.userId },
+          { email: normalizedEmail },
+        ],
+      },
+    });
+
+    const targetUserId = dbUser ? dbUser.id : authUser.userId;
+    const effectiveRole = dbUser?.role || authUser.role || "BUYER";
+
+    await db.user.updateMany({
+      where: {
+        OR: [
+          { id: targetUserId },
+          { email: normalizedEmail },
+        ],
+      },
       data: {
         emailVerified: now,
       },
@@ -613,8 +744,8 @@ export async function verifyBuyerOtpAction(otpInput: string): Promise<{
 
     // Update session cookie
     await setEarthcentricSessionCookie({
-      id: authUser.userId,
-      role: authUser.role || "BUYER",
+      id: targetUserId,
+      role: effectiveRole,
       buyerOnboardingCompleted: false,
       mobileNumberSubmitted: true,
     });
@@ -622,7 +753,7 @@ export async function verifyBuyerOtpAction(otpInput: string): Promise<{
     return {
       success: true,
       step: "PROFILE_COMPLETION",
-      role: authUser.role || "BUYER",
+      role: effectiveRole,
     };
   } catch (err: any) {
     console.error("verifyBuyerOtpAction error:", err);
@@ -682,9 +813,25 @@ export async function completeBuyerProfileAction(data: {
 
     const fullStreet = `${building}, ${street}`;
 
+    const dbUser = await db.user.findFirst({
+      where: {
+        OR: [
+          { id: authUser.userId },
+          { email: authUser.email.toLowerCase() },
+        ],
+      },
+      select: { id: true, role: true },
+    });
+
+    if (!dbUser) {
+      return { success: false, error: "User account could not be found." };
+    }
+
+    const targetUserId = dbUser.id;
+
     // Upsert default Address
     const existingAddress = await db.address.findFirst({
-      where: { userId: authUser.userId, isDefault: true },
+      where: { userId: targetUserId, isDefault: true },
     });
 
     if (existingAddress) {
@@ -703,7 +850,7 @@ export async function completeBuyerProfileAction(data: {
     } else {
       await db.address.create({
         data: {
-          userId: authUser.userId,
+          userId: targetUserId,
           street: fullStreet,
           city,
           state,
@@ -717,7 +864,7 @@ export async function completeBuyerProfileAction(data: {
 
     const now = new Date();
     const updatedUser = await db.user.update({
-      where: { id: authUser.userId },
+      where: { id: targetUserId },
       data: {
         name,
         buyerOnboardingCompleted: true,

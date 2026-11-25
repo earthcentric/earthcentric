@@ -46,7 +46,14 @@ const COUNTRY_CODES = [
 function BuyerLoginContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const redirectTarget = searchParams.get("redirect_url") || "/marketplace";
+  const rawRedirect = searchParams.get("redirect_url");
+  const redirectTarget =
+    rawRedirect &&
+    !rawRedirect.startsWith("/auth/") &&
+    !rawRedirect.startsWith("/sign-in") &&
+    !rawRedirect.startsWith("/sign-up")
+      ? rawRedirect
+      : "/marketplace";
 
   const { isSignedIn, isLoaded: clerkLoaded } = useClerkAuth();
   const { user: clerkUser, isLoaded: userLoaded } = useUser();
@@ -97,124 +104,96 @@ function BuyerLoginContent() {
 
     async function checkState() {
       try {
-        // Fast-path: If user is signed in with Clerk, detect identity immediately
-        if (isSignedIn && clerkUser) {
-          const clerkEmail = clerkUser.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
-          const clerkName =
-            clerkUser.fullName ||
-            [clerkUser.firstName, clerkUser.lastName].filter(Boolean).join(" ") ||
-            clerkUser.username ||
-            "";
+        // Wait until Clerk finishes client-side initialization
+        if (!clerkLoaded || !userLoaded) {
+          return;
+        }
 
-          if (clerkEmail) {
-            setBuyerEmail(clerkEmail);
-            if (clerkName) {
-              setBuyerName(clerkName);
-              setDeliveryName((prev) => prev || clerkName);
-            }
+        const clerkEmail =
+          clerkUser?.primaryEmailAddress?.emailAddress?.trim().toLowerCase() ||
+          clerkUser?.emailAddresses?.[0]?.emailAddress?.trim().toLowerCase();
 
-            const state = await getBuyerAuthState();
-            if (!active) return;
+        const clerkName =
+          clerkUser?.fullName ||
+          [clerkUser?.firstName, clerkUser?.lastName].filter(Boolean).join(" ") ||
+          clerkUser?.username ||
+          "";
 
-            if (state.role === "WORKER" || clerkEmail === "bluegamer355@gmail.com") {
-              setStep("SUCCESS");
-              setTimeout(() => {
-                router.replace("/worker/dashboard");
-              }, 300);
-              return;
-            }
-
-            if (state.role === "ADMIN" || clerkEmail === "rkearthcentric@gmail.com") {
-              setStep("SUCCESS");
-              setTimeout(() => {
-                router.replace("/admin/dashboard");
-              }, 300);
-              return;
-            }
-
-            if (state.authenticated && state.step === "COMPLETED") {
-              setStep("SUCCESS");
-              setTimeout(() => {
-                if (state.role === "WORKER" || clerkEmail === "bluegamer355@gmail.com") {
-                  router.replace("/worker/dashboard");
-                } else if (state.role === "SELLER") {
-                  router.replace("/seller/dashboard");
-                } else {
-                  router.replace(redirectTarget);
-                }
-              }, 300);
-              return;
-            }
-
-            if (state.mobileNumber) setMobileNumber(state.mobileNumber);
-            if (state.countryCode) setCountryCode(state.countryCode);
-
-            if (state.step === "PROFILE_COMPLETION") {
-              setStep("PROFILE_COMPLETION");
-            } else if (state.step === "OTP_VERIFICATION") {
-              setStep("OTP_VERIFICATION");
-            } else {
-              setStep("MOBILE_NUMBER");
-            }
-            setLoadingState(false);
-            return;
+        if (clerkEmail) {
+          setBuyerEmail(clerkEmail);
+          if (clerkName) {
+            setBuyerName(clerkName);
+            setDeliveryName((prev) => prev || clerkName);
           }
         }
 
-        const state = await getBuyerAuthState();
+        // Pass clerkEmail so server can immediately sync user identity and issue earthcentric_session
+        const state = await getBuyerAuthState(clerkEmail);
         if (!active) return;
-
-        if (!state.authenticated) {
-          setStep("GOOGLE_LOGIN");
-          setLoadingState(false);
-          return;
-        }
-
-        // Worker and Super Admin are exempt
-        if (state.role === "WORKER" || state.email === "bluegamer355@gmail.com") {
-          router.replace("/worker/dashboard");
-          return;
-        }
-
-        if (state.role === "ADMIN" || state.email === "rkearthcentric@gmail.com") {
-          router.replace("/admin/dashboard");
-          return;
-        }
 
         if (state.email) {
           setBuyerEmail(state.email);
         }
         if (state.name) {
           setBuyerName(state.name);
-          setDeliveryName((prev) => prev || state.name || "");
-        } else if (clerkUser?.fullName) {
-          setDeliveryName((prev) => prev || clerkUser.fullName || "");
+          setDeliveryName((prev) => prev || state.name || clerkName);
+        } else if (clerkName) {
+          setDeliveryName((prev) => prev || clerkName);
         }
         if (state.mobileNumber) setMobileNumber(state.mobileNumber);
         if (state.countryCode) setCountryCode(state.countryCode);
 
-        const stepParam = searchParams.get("step");
-        if (stepParam === "otp" && (state.email || state.step === "OTP_VERIFICATION")) {
-          setStep("OTP_VERIFICATION");
-        } else if (state.step === "COMPLETED") {
+        // If not authenticated via Clerk and not via custom session
+        if (!state.authenticated && !isSignedIn) {
+          setStep("GOOGLE_LOGIN");
+          setLoadingState(false);
+          return;
+        }
+
+        // Fast-path routing for Worker
+        if (state.role === "WORKER" || clerkEmail === "bluegamer355@gmail.com" || state.email === "bluegamer355@gmail.com") {
           setStep("SUCCESS");
           setTimeout(() => {
-            if (state.role === "WORKER") {
-              router.replace("/worker/dashboard");
-            } else if (state.role === "SELLER") {
-              router.replace("/seller/dashboard");
-            } else {
-              router.replace(redirectTarget);
-            }
-          }, 400);
-        } else if (state.step === "PROFILE_COMPLETION") {
+            router.replace("/worker/dashboard");
+          }, 300);
+          return;
+        }
+
+        // Fast-path routing for Admin
+        if (state.role === "ADMIN" || clerkEmail === "rkearthcentric@gmail.com" || state.email === "rkearthcentric@gmail.com") {
+          setStep("SUCCESS");
+          setTimeout(() => {
+            router.replace("/admin/dashboard");
+          }, 300);
+          return;
+        }
+
+        // Fast-path routing for Seller
+        if (state.role === "SELLER") {
+          setStep("SUCCESS");
+          setTimeout(() => {
+            router.replace("/seller/dashboard");
+          }, 300);
+          return;
+        }
+
+        // Fast-path routing for completed buyer onboarding
+        if (state.step === "COMPLETED") {
+          setStep("SUCCESS");
+          setTimeout(() => {
+            router.replace(redirectTarget);
+          }, 300);
+          return;
+        }
+
+        // Active buyer onboarding steps
+        if (state.step === "PROFILE_COMPLETION") {
           setStep("PROFILE_COMPLETION");
         } else if (state.step === "OTP_VERIFICATION") {
           setStep("OTP_VERIFICATION");
-        } else if (state.step === "MOBILE_NUMBER") {
-          setStep("MOBILE_NUMBER");
         } else {
-          setStep("GOOGLE_LOGIN");
+          // If authenticated with Google, advance to Step 2: MOBILE_NUMBER
+          setStep("MOBILE_NUMBER");
         }
       } catch (e) {
         console.error("Failed to check buyer auth state:", e);
