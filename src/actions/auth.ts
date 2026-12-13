@@ -3,11 +3,13 @@
 import db from "@/lib/db";
 import { sendWelcomeEmail } from "@/lib/email";
 import { uploadImage, deleteImage, getPublicIdFromDb } from "@/lib/cloudinary";
-import { isConfiguredSellerEmail, isSuperAdminEmail } from "@/lib/account-roles";
+import { isConfiguredSellerEmail, isSuperAdminEmail, isWorkerEmail } from "@/lib/account-roles";
 import { getVerifiedClerkIdentity } from "@/lib/clerk-identity";
 import crypto from "crypto";
+import bcrypt from "bcryptjs";
 import { cookies } from "next/headers";
 import { setEarthcentricSessionCookie } from "@/lib/session";
+import { verifyAdminAuth, verifyAuthenticatedUser } from "@/lib/auth-server";
 
 function hashPassword(password: string): string {
   return crypto.createHash("sha256").update(password).digest("hex");
@@ -29,8 +31,33 @@ export async function loginUser(email: string, password?: string): Promise<{ suc
     }
 
     if (user.password) {
-      const hashedInput = hashPassword(password);
-      if (user.password !== hashedInput) {
+      const isBcrypt =
+        user.password.startsWith("$2a$") ||
+        user.password.startsWith("$2b$") ||
+        user.password.startsWith("$2y$");
+      let passwordMatches = false;
+
+      if (isBcrypt) {
+        passwordMatches = await bcrypt.compare(password, user.password);
+      } else {
+        // Legacy SHA-256 comparison
+        const legacyHash = hashPassword(password);
+        if (user.password === legacyHash) {
+          passwordMatches = true;
+          // Transparently upgrade to salted bcrypt hash
+          try {
+            const upgradedHash = await bcrypt.hash(password, 12);
+            await db.user.update({
+              where: { id: user.id },
+              data: { password: upgradedHash },
+            });
+          } catch (upgradeErr) {
+            console.warn("Failed to transparently upgrade password to bcrypt:", upgradeErr);
+          }
+        }
+      }
+
+      if (!passwordMatches) {
         return { success: false, error: "Invalid email or password" };
       }
     } else {
@@ -80,17 +107,15 @@ export async function signupUser(
       return { success: false, error: "Choose a valid account type." };
     }
 
-    // --- Guard: For BUYER registrations, ensure email was OTP-verified ---
-    if (role === "BUYER") {
-      const otpRecord = await db.otpVerification.findUnique({
-        where: { email: normalizedEmail },
-      });
-      if (!otpRecord || !otpRecord.verified) {
-        return {
-          success: false,
-          error: "Email not verified. Please complete OTP verification first.",
-        };
-      }
+    // --- Guard: Ensure email was OTP-verified before account creation ---
+    const otpRecord = await db.otpVerification.findUnique({
+      where: { email: normalizedEmail },
+    });
+    if (!otpRecord || !otpRecord.verified) {
+      return {
+        success: false,
+        error: "Email not verified. Please complete OTP verification first.",
+      };
     }
 
     const existing = await db.user.findUnique({
@@ -101,8 +126,8 @@ export async function signupUser(
       return { success: false, error: "User with this email already exists" };
     }
 
-    const userId = `u-${Math.random().toString(36).substring(2, 10)}`;
-    const hashedPassword = password ? hashPassword(password) : null;
+    const userId = crypto.randomUUID();
+    const hashedPassword = password ? await bcrypt.hash(password, 12) : null;
 
     const user = await db.user.create({
       data: {
@@ -112,22 +137,20 @@ export async function signupUser(
         password: hashedPassword,
         phone: phone || null,
         role,
-        // Mark emailVerified since we confirmed via OTP
-        emailVerified: role === "BUYER" ? new Date() : null,
+        // Mark emailVerified since confirmed via OTP
+        emailVerified: new Date(),
       }
     });
 
     // Clean up OtpVerification row after successful account creation
-    if (role === "BUYER") {
-      await db.otpVerification.delete({ where: { email: normalizedEmail } }).catch(() => {
-        // Non-fatal — ignore if already deleted
-      });
-    }
+    await db.otpVerification.delete({ where: { email: normalizedEmail } }).catch(() => {
+      // Non-fatal — ignore if already deleted
+    });
 
     // Create Welcome Notification for new buyer
     if (role === "BUYER") {
       try {
-        const { createNotification } = await import("@/actions/notifications");
+        const { createNotification } = await import("@/lib/notification-service");
         await createNotification(
           user.id,
           "Welcome to EarthCentric! 🌿",
@@ -176,15 +199,35 @@ export async function syncUserInDb(userData: {
   id: string;
   email: string;
 }) {
-  const normalizedUserDataEmail = userData.email.trim().toLowerCase();
-  const isSuperAdminFallback = isSuperAdminEmail(normalizedUserDataEmail);
-  const isConfiguredSellerFallback = isConfiguredSellerEmail(normalizedUserDataEmail);
+  let identity: Awaited<ReturnType<typeof getVerifiedClerkIdentity>>;
+  try {
+    identity = await getVerifiedClerkIdentity();
+  } catch (error) {
+    console.error("Failed to verify Clerk identity:", error);
+    return {
+      success: false as const,
+      error: "Your signed-in account could not be verified. Sign out and sign in again.",
+    };
+  }
+  if (
+    !identity ||
+    identity.id !== userData.id ||
+    identity.email !== userData.email.trim().toLowerCase()
+  ) {
+    return {
+      success: false as const,
+      error: "Your signed-in Clerk account could not be verified. Sign out and sign in again.",
+    };
+  }
+  const normalizedUserDataEmail = identity.email;
+  const isSuperAdminFallback = isSuperAdminEmail(identity.email);
+  const isConfiguredSellerFallback = isConfiguredSellerEmail(identity.email);
 
-  if (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock")) {
+  if (process.env.NODE_ENV !== "production" && (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock"))) {
     const role = isSuperAdminFallback ? "ADMIN" : (isConfiguredSellerFallback ? "SELLER" : "BUYER");
     const fallbackUser = {
-      id: userData.id,
-      name: normalizedUserDataEmail.split("@")[0],
+      id: identity.id,
+      name: identity.name || normalizedUserDataEmail.split("@")[0],
       email: normalizedUserDataEmail,
       phone: null,
       role: role as any,
@@ -205,18 +248,6 @@ export async function syncUserInDb(userData: {
   }
 
   try {
-    const identity = await getVerifiedClerkIdentity();
-    if (
-      !identity ||
-      identity.id !== userData.id ||
-      identity.email !== userData.email.trim().toLowerCase()
-    ) {
-      return {
-        success: false as const,
-        error: "Your signed-in Clerk account could not be verified. Sign out and sign in again.",
-      };
-    }
-
     const normalizedEmail = identity.email;
 
     const existingUser = await db.user.findUnique({
@@ -226,15 +257,18 @@ export async function syncUserInDb(userData: {
 
     const isSuperAdmin = isSuperAdminEmail(normalizedEmail);
     const isConfiguredSeller = isConfiguredSellerEmail(normalizedEmail);
+    const isWorker = isWorkerEmail(normalizedEmail);
     const targetRole = isSuperAdmin
       ? "ADMIN"
       : existingUser?.role === "ADMIN"
         ? "ADMIN"
-        : existingUser?.seller
-          ? "SELLER"
-          : isConfiguredSeller
+        : existingUser?.role === "WORKER" || isWorker
+          ? "WORKER"
+          : existingUser?.seller
             ? "SELLER"
-            : existingUser?.role || "BUYER";
+            : isConfiguredSeller
+              ? "SELLER"
+              : existingUser?.role || "BUYER";
 
     // Upsert the User record in database
     const user = await db.user.upsert({
@@ -265,15 +299,25 @@ export async function syncUserInDb(userData: {
       );
     }
 
+    const isBuyerCompleted = targetRole === "BUYER" ? !!user.buyerOnboardingCompleted : true;
+
     const finalUser = {
       id: user.id,
       name: user.name || "",
       email: user.email,
-      phone: user.phone || null,
+      phone: user.phone || user.mobileNumber || null,
+      mobileNumber: user.mobileNumber || null,
+      mobileNumberCountryCode: user.mobileNumberCountryCode || "+91",
+      mobileNumberSubmitted: !!user.mobileNumberSubmitted,
+      buyerOnboardingCompleted: isBuyerCompleted,
+      buyerVerifiedAt: user.buyerVerifiedAt || null,
       role: user.role as any,
       sellerStatus: user.seller?.verificationStatus as any,
       sellerId: user.seller?.id,
       badges: user.seller?.badges || [],
+      gstStatus: (user as any).gstStatus || "NOT_SUBMITTED",
+      gstin: (user as any).gstin || null,
+      gstBusinessName: (user as any).gstBusinessName || null,
       isNewUser: !existingUser,
     };
     
@@ -281,6 +325,8 @@ export async function syncUserInDb(userData: {
       id: user.id,
       role: user.role,
       sellerStatus: user.seller?.verificationStatus,
+      buyerOnboardingCompleted: user.role === "ADMIN" || user.role === "SELLER" || user.role === "WORKER" || isBuyerCompleted,
+      mobileNumberSubmitted: user.role === "ADMIN" || user.role === "SELLER" || user.role === "WORKER" || !!user.mobileNumberSubmitted,
     });
 
     return { success: true as const, user: finalUser };
@@ -331,27 +377,42 @@ export async function syncUserInDb(userData: {
   }
 }
 
-export async function setSellerSessionCookie(userId: string, role: string = "SELLER", sellerStatus: string = "APPROVED") {
+export async function setSellerSessionCookie(
+  userId: string,
+  _role: string = "SELLER",
+  _sellerStatus: string = "APPROVED"
+) {
   try {
-    if (process.env.NODE_ENV === "production") {
-      const identity = await getVerifiedClerkIdentity();
-      if (!identity) return { success: false };
+    void _role;
+    void _sellerStatus;
+    const identity = await verifyAuthenticatedUser();
+    if (
+      !identity.authorized ||
+      !identity.userId ||
+      identity.userId !== userId ||
+      identity.role !== "SELLER" ||
+      !identity.sellerId
+    ) return { success: false };
 
-      const user = await db.user.findUnique({
-        where: { email: identity.email },
-        include: { seller: true },
+    if (process.env.NODE_ENV !== "production" && (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock"))) {
+      await setEarthcentricSessionCookie({
+        id: identity.userId,
+        role: "SELLER",
+        sellerStatus: "APPROVED",
       });
-      if (!user || user.role !== "SELLER" || !user.seller || user.id !== userId) {
-        return { success: false };
-      }
-      role = user.role;
-      sellerStatus = user.seller.verificationStatus;
+      return { success: true };
     }
 
+    const seller = await db.seller.findUnique({
+      where: { id: identity.sellerId },
+      select: { verificationStatus: true },
+    });
+    if (!seller) return { success: false };
+
     await setEarthcentricSessionCookie({
-      id: userId,
-      role,
-      sellerStatus,
+      id: identity.userId,
+      role: "SELLER",
+      sellerStatus: seller.verificationStatus,
     });
     return { success: true };
   } catch (e) {
@@ -360,22 +421,19 @@ export async function setSellerSessionCookie(userId: string, role: string = "SEL
   }
 }
 
-export async function setAdminSessionCookie(userId: string = "admin-1") {
+export async function setAdminSessionCookie(userId?: string) {
   try {
-    if (process.env.NODE_ENV === "production") {
-      const identity = await getVerifiedClerkIdentity();
-      if (!identity) return { success: false };
+    const identity = await verifyAuthenticatedUser();
+    const admin = await verifyAdminAuth();
+    if (
+      !identity.authorized ||
+      !identity.userId ||
+      !admin.authorized ||
+      admin.userId !== identity.userId ||
+      (userId && identity.userId !== userId)
+    ) return { success: false };
 
-      const user = await db.user.findUnique({
-        where: { email: identity.email },
-        select: { id: true, role: true },
-      });
-      if (!user || user.id !== userId || user.role !== "ADMIN") {
-        return { success: false };
-      }
-    }
-
-    await setEarthcentricSessionCookie({ id: userId, role: "ADMIN" });
+    await setEarthcentricSessionCookie({ id: identity.userId, role: "ADMIN" });
     return { success: true };
   } catch (e) {
     console.error("Failed to set admin session cookie:", e);
@@ -383,16 +441,20 @@ export async function setAdminSessionCookie(userId: string = "admin-1") {
   }
 }
 
-export async function updateUserProfilePicture(userId: string, base64Image: string): Promise<string> {
+export async function updateUserProfilePicture(_userId: string, base64Image: string): Promise<string> {
+  const auth = await verifyAuthenticatedUser();
+  if (!auth.authorized || !auth.userId) {
+    throw new Error("Sign in before updating your profile picture.");
+  }
   const resultJson = await uploadImage(base64Image, "buyer-profile");
   
-  if (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock")) {
+  if (process.env.NODE_ENV !== "production" && (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock"))) {
     return resultJson;
   }
   
   try {
     const existingUser = await db.user.findUnique({
-      where: { id: userId },
+      where: { id: auth.userId },
       select: { image: true }
     });
     
@@ -404,7 +466,7 @@ export async function updateUserProfilePicture(userId: string, base64Image: stri
     }
     
     await db.user.update({
-      where: { id: userId },
+      where: { id: auth.userId },
       data: { image: resultJson }
     });
   } catch (error) {

@@ -6,6 +6,8 @@ export interface EarthcentricSession {
   id: string;
   role: string;
   sellerStatus?: string;
+  buyerOnboardingCompleted?: boolean;
+  mobileNumberSubmitted?: boolean;
   issuedAt: number;
   expiresAt: number;
 }
@@ -14,6 +16,8 @@ interface SessionClaims {
   id: string;
   role: string;
   sellerStatus?: string;
+  buyerOnboardingCompleted?: boolean;
+  mobileNumberSubmitted?: boolean;
 }
 
 function getSessionSecret(): string {
@@ -109,13 +113,15 @@ export async function verifyEarthcentricSession(token: string): Promise<Earthcen
   if (
     typeof session.id !== "string" ||
     !session.id ||
-    (session.role !== "BUYER" && session.role !== "SELLER" && session.role !== "ADMIN") ||
+    (session.role !== "BUYER" && session.role !== "SELLER" && session.role !== "ADMIN" && session.role !== "WORKER") ||
     typeof session.issuedAt !== "number" ||
     typeof session.expiresAt !== "number" ||
     session.issuedAt > now + 60 ||
     session.expiresAt <= now ||
     session.expiresAt - session.issuedAt !== SESSION_TTL_SECONDS ||
-    (session.sellerStatus !== undefined && typeof session.sellerStatus !== "string")
+    (session.sellerStatus !== undefined && typeof session.sellerStatus !== "string") ||
+    (session.buyerOnboardingCompleted !== undefined && typeof session.buyerOnboardingCompleted !== "boolean") ||
+    (session.mobileNumberSubmitted !== undefined && typeof session.mobileNumberSubmitted !== "boolean")
   ) {
     return null;
   }
@@ -123,6 +129,12 @@ export async function verifyEarthcentricSession(token: string): Promise<Earthcen
     id: session.id,
     role: session.role,
     ...(typeof session.sellerStatus === "string" ? { sellerStatus: session.sellerStatus } : {}),
+    ...(typeof session.buyerOnboardingCompleted === "boolean"
+      ? { buyerOnboardingCompleted: session.buyerOnboardingCompleted }
+      : {}),
+    ...(typeof session.mobileNumberSubmitted === "boolean"
+      ? { mobileNumberSubmitted: session.mobileNumberSubmitted }
+      : {}),
     issuedAt: session.issuedAt,
     expiresAt: session.expiresAt,
   };
