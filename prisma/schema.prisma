@@ -96,49 +96,49 @@ model OtpVerification {
 }
 
 model Seller {
-  id                 String             @id @default(cuid())
-  userId             String             @unique
-  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
-  companyName        String
-  businessType       String // e.g. Manufacturer, Brand, Supplier
-  description        String?
-  logoUrl            String?
-  website            String?
-  gstNumber          String?
-  panNumber          String?
-  declaredRevenue    String? // Estimated/Annual revenue declared by the seller during onboarding
-  verificationStatus VerificationStatus @default(PENDING)
-  verifiedAt         DateTime?
-  rejectionReason    String?
-  trustScore         Float              @default(0)
-  badges             String[] // Array of badge labels (e.g. "Verified Business", "Verified Sustainable Manufacturer")
-  phone              String?
-  ownerName          String?
-  founderName        String?
-  aadharNumber       String?
-  factoryAddress     String?
-  pickupAddress      String?
-  companyAddress     String?
-  bankAccountNo              String?
-  bankName                   String?
-  bankIfsc                   String?
-  bankProofUrl               String?
-  bankAccountHolderName      String?
-  upiId                      String?
-  upiHolderName              String?
-  payoutVerificationStatus   String                     @default("NOT_SUBMITTED") // NOT_SUBMITTED, PENDING_VERIFICATION, VERIFIED, VERIFICATION_FAILED, UPDATE_REQUIRED
-  payoutRejectionReason      String?
-  payoutVerifiedAt           DateTime?
-  payoutVerifiedBy           String?
-  registrationFeePaid        Boolean                    @default(false)
-  registrationPaymentStatus  String                     @default("PENDING") // NOT_REQUIRED, PENDING, PAID, FAILED
-  registrationFeePaidAt      DateTime?
-  registrationFeeOrderId     String?
+  id                           String             @id @default(cuid())
+  userId                       String             @unique
+  user                         User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  companyName                  String
+  businessType                 String // e.g. Manufacturer, Brand, Supplier
+  description                  String?
+  logoUrl                      String?
+  website                      String?
+  gstNumber                    String?
+  panNumber                    String?
+  declaredRevenue              String? // Estimated/Annual revenue declared by the seller during onboarding
+  verificationStatus           VerificationStatus @default(PENDING)
+  verifiedAt                   DateTime?
+  rejectionReason              String?
+  trustScore                   Float              @default(0)
+  badges                       String[] // Array of badge labels (e.g. "Verified Business", "Verified Sustainable Manufacturer")
+  phone                        String?
+  ownerName                    String?
+  founderName                  String?
+  aadharNumber                 String?
+  factoryAddress               String?
+  pickupAddress                String?
+  companyAddress               String?
+  bankAccountNo                String?
+  bankName                     String?
+  bankIfsc                     String?
+  bankProofUrl                 String?
+  bankAccountHolderName        String?
+  upiId                        String?
+  upiHolderName                String?
+  payoutVerificationStatus     String             @default("NOT_SUBMITTED") // NOT_SUBMITTED, PENDING_VERIFICATION, VERIFIED, VERIFICATION_FAILED, UPDATE_REQUIRED
+  payoutRejectionReason        String?
+  payoutVerifiedAt             DateTime?
+  payoutVerifiedBy             String?
+  registrationFeePaid          Boolean            @default(false)
+  registrationPaymentStatus    String             @default("PENDING") // NOT_REQUIRED, PENDING, PAID, FAILED
+  registrationFeePaidAt        DateTime?
+  registrationFeeOrderId       String?
   registrationFeeTransactionId String?
-  cashfreeBeneficiaryId      String?
-  commissionRate             Float?                     @default(10.0)
-  createdAt                  DateTime                   @default(now())
-  updatedAt                  DateTime                   @updatedAt
+  cashfreeBeneficiaryId        String?
+  commissionRate               Float?             @default(10.0)
+  createdAt                    DateTime           @default(now())
+  updatedAt                    DateTime           @updatedAt
 
   documents            SellerDocument[]
   products             Product[]
@@ -198,10 +198,10 @@ model Product {
   wholesalePrice       Float?
   originalPrice        Float?
   unitsPerBox          Int           @default(100) // Bulk pieces / units per box
-  sellerBasePrice      Float?        // Seller base price / expected payout per box
-  commissionAmount     Float?        // EarthCentric commission amount per box
-  twoBoxPrice          Float?        // Specific approved price for exactly 2 boxes (e.g. ₹3.50)
-  threePlusBoxPrice    Float?        // Specific approved price per box for 3+ boxes (e.g. ₹1.60)
+  sellerBasePrice      Float? // Seller base price / expected payout per box
+  commissionAmount     Float? // EarthCentric commission amount per box
+  twoBoxPrice          Float? // Specific approved price for exactly 2 boxes (e.g. ₹3.50)
+  threePlusBoxPrice    Float? // Specific approved price per box for 3+ boxes (e.g. ₹1.60)
   bulkPricingApproved  Boolean       @default(true) // Super Admin bulk pricing approval
   minBulkBoxes         Int?          @default(2)
   maxBulkBoxes         Int?
@@ -263,35 +263,35 @@ model ProductImage {
 }
 
 model Order {
-  id             String      @id @default(cuid())
-  userId         String
-  user           User        @relation(fields: [userId], references: [id])
-  sellerId       String?
-  seller         Seller?     @relation(fields: [sellerId], references: [id])
-  addressId      String
-  address        Address     @relation(fields: [addressId], references: [id])
-  totalAmount    Float
-  shippingFee    Float       @default(0)
-  grossAmount    Float?
-  totalSellerBaseAmount Float?      // Total seller base revenue across order items
-  commissionRate Float?        @default(10.0)
-  commissionAmount Float?
-  sellerNetAmount Float?
-  totalBoxes     Int?          @default(1)
-  gstin          String?
-  paymentGroupId String? // To group orders from different sellers paid together
-  checkoutRequestId String?
-  status         OrderStatus @default(PLACED)
-  deliveredAt    DateTime?
-  isForwardedToSeller          Boolean   @default(false)
+  id                           String      @id @default(cuid())
+  userId                       String
+  user                         User        @relation(fields: [userId], references: [id])
+  sellerId                     String?
+  seller                       Seller?     @relation(fields: [sellerId], references: [id])
+  addressId                    String
+  address                      Address     @relation(fields: [addressId], references: [id])
+  totalAmount                  Float
+  shippingFee                  Float       @default(0)
+  grossAmount                  Float?
+  totalSellerBaseAmount        Float? // Total seller base revenue across order items
+  commissionRate               Float?      @default(10.0)
+  commissionAmount             Float?
+  sellerNetAmount              Float?
+  totalBoxes                   Int?        @default(1)
+  gstin                        String?
+  paymentGroupId               String? // To group orders from different sellers paid together
+  checkoutRequestId            String?
+  status                       OrderStatus @default(PLACED)
+  deliveredAt                  DateTime?
+  isForwardedToSeller          Boolean     @default(false)
   forwardedAt                  DateTime?
   forwardedByAdminEmail        String?
   assignedSellerId             String?
   adminFulfillmentInstructions String?
   fulfillmentDeadline          DateTime?
-  adminReviewStatus            String    @default("PENDING_REVIEW")
-  createdAt      DateTime    @default(now())
-  updatedAt      DateTime    @updatedAt
+  adminReviewStatus            String      @default("PENDING_REVIEW")
+  createdAt                    DateTime    @default(now())
+  updatedAt                    DateTime    @updatedAt
 
   items             OrderItem[]
   payment           Payment?
@@ -356,7 +356,7 @@ model ReturnCollection {
   order              Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
   status             String            @default("COLLECTION_PENDING") // COLLECTION_PENDING, SCHEDULED, COLLECTED, INSPECTION_PENDING, RETURNED_TO_SELLER, FAILED
   approvedAt         DateTime          @default(now())
-  collectionDeadline DateTime          // 5 days after approval
+  collectionDeadline DateTime // 5 days after approval
   scheduledAt        DateTime?
   collectedAt        DateTime?
   inspectedAt        DateTime?
@@ -370,21 +370,21 @@ model ReturnCollection {
 }
 
 model OrderItem {
-  id        String  @id @default(cuid())
-  orderId   String
-  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  productId String
-  product   Product @relation(fields: [productId], references: [id])
-  quantity  Int
-  boxes     Int?    @default(1)
-  unitsPerBox Int?  @default(100)
-  totalUnits  Int?  @default(100)
-  pricePerBox Float?
-  sellerBasePrice Float? // Snapshot of seller base price per box
-  commissionRate Float? @default(10.0)
+  id               String  @id @default(cuid())
+  orderId          String
+  order            Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId        String
+  product          Product @relation(fields: [productId], references: [id])
+  quantity         Int
+  boxes            Int?    @default(1)
+  unitsPerBox      Int?    @default(100)
+  totalUnits       Int?    @default(100)
+  pricePerBox      Float?
+  sellerBasePrice  Float? // Snapshot of seller base price per box
+  commissionRate   Float?  @default(10.0)
   commissionAmount Float?
-  sellerNetAmount Float?
-  price     Float // Lock in price at checkout
+  sellerNetAmount  Float?
+  price            Float // Lock in price at checkout
 }
 
 model Cart {
@@ -430,29 +430,39 @@ model WishlistItem {
 }
 
 model Address {
-  id         String  @id @default(cuid())
-  userId     String
-  user       User    @relation(fields: [userId], references: [id], onDelete: Cascade)
-  street     String
-  city       String
-  state      String
-  postalCode String
-  country             String
-  label               String  @default("Home")
-  landmark            String?
-  latitude            Float?
-  longitude           Float?
-  geocodingProvider   String?
-  providerLocationId String?
-  isDefault           Boolean @default(false)
-  updatedAt           DateTime @updatedAt
-  orders     Order[]
+  id                   String   @id @default(cuid())
+  userId               String
+  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  recipientName        String?
+  phone                String?
+  houseNumber          String?
+  street               String
+  area                 String?
+  district             String?
+  city                 String
+  state                String
+  postalCode           String
+  country              String
+  label                String   @default("Home")
+  landmark             String?
+  latitude             Float?
+  longitude            Float?
+  geocodingProvider    String?
+  providerLocationId   String?
+  googlePlaceId        String?
+  locationSource       String?
+  mapsUrl              String?
+  deliveryInstructions String?
+  isDefault            Boolean  @default(false)
+  updatedAt            DateTime @updatedAt
+  orders               Order[]
 }
 
 model WarehouseLocation {
   id                 String   @id @default(cuid())
   sellerId           String   @unique
   seller             Seller   @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  warehouseName      String?
   address            String
   street             String
   landmark           String?
@@ -464,6 +474,8 @@ model WarehouseLocation {
   longitude          Float?
   geocodingProvider  String?
   providerLocationId String?
+  googlePlaceId      String?
+  locationSource     String?
   isActive           Boolean  @default(true)
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt

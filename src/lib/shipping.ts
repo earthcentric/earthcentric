@@ -330,6 +330,12 @@ export async function quoteSellerShipments(
     if (!warehouse || !warehouse.isActive) {
       throw new Error(`Seller ${seller.companyName} has not registered an active warehouse.`);
     }
+    if (
+      warehouse.latitude == null || warehouse.longitude == null ||
+      address.latitude == null || address.longitude == null
+    ) {
+      throw new Error("A confirmed warehouse and delivery location are required before shipping can be quoted.");
+    }
     if (!/^\d{6}$/.test(warehouse.postalCode)) {
       throw new Error(`Seller ${seller.companyName} needs to complete its warehouse PIN code.`);
     }
@@ -375,9 +381,15 @@ export async function quoteSellerShipments(
           routeDistanceKm = route.distanceKm;
           routeDurationMinutes = route.durationMinutes;
           routeProvider = route.provider;
+        } else {
+          throw new Error("Google Routes could not find a road route for this delivery.");
         }
       } catch (error) {
-        console.warn("Road route unavailable; configured PIN-zone fallback will be considered.", error);
+        throw new Error(
+          error instanceof Error
+            ? error.message
+            : "Road distance could not be calculated. Delivery pricing was not created."
+        );
       }
     }
 

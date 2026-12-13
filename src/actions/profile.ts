@@ -12,7 +12,12 @@ import { reverseGeocode } from "@/lib/location-services";
 export interface AddressData {
   id?: string;
   label?: "Home" | "Office" | "Other";
+  recipientName?: string | null;
+  phone?: string | null;
+  houseNumber?: string | null;
   street: string;
+  area?: string | null;
+  district?: string | null;
   landmark?: string | null;
   city: string;
   state: string;
@@ -22,6 +27,10 @@ export interface AddressData {
   longitude?: number | null;
   geocodingProvider?: string | null;
   providerLocationId?: string | null;
+  googlePlaceId?: string | null;
+  locationSource?: string | null;
+  mapsUrl?: string | null;
+  deliveryInstructions?: string | null;
   isDefault?: boolean;
 }
 
@@ -76,7 +85,7 @@ async function validateAddressPayload(
     return "The selected map coordinates are invalid.";
   }
   if (hasLatitude && verifyCoordinates) {
-    if (address.geocodingProvider !== "Nominatim") {
+    if (!["Google_Geocoding", "Google_Places", "Nominatim"].includes(address.geocodingProvider || "")) {
       return "Map coordinates must come from the configured geocoding provider. You can still save the address manually without coordinates.";
     }
     const verifiedLocation = await reverseGeocode(address.latitude!, address.longitude!);
@@ -160,10 +169,15 @@ export async function getUserAddresses(userId: string): Promise<AddressData[]> {
       },
       orderBy: [{ isDefault: "desc" }, { id: "asc" }],
     });
-    return addresses.map((a: any) => ({
+    return addresses.map((a) => ({
       id: a.id,
       label: a.label as AddressData["label"],
+      recipientName: a.recipientName,
+      phone: a.phone,
+      houseNumber: a.houseNumber,
       street: a.street,
+      area: a.area,
+      district: a.district,
       landmark: a.landmark,
       city: a.city,
       state: a.state,
@@ -173,6 +187,10 @@ export async function getUserAddresses(userId: string): Promise<AddressData[]> {
       longitude: a.longitude,
       geocodingProvider: a.geocodingProvider,
       providerLocationId: a.providerLocationId,
+      googlePlaceId: a.googlePlaceId,
+      locationSource: a.locationSource,
+      mapsUrl: a.mapsUrl,
+      deliveryInstructions: a.deliveryInstructions,
       isDefault: a.isDefault,
     }));
   } catch (e) {
@@ -203,7 +221,12 @@ export async function addUserAddress(
         data: {
           userId: auth.userId!,
           label: address.label || "Home",
+          recipientName: address.recipientName?.trim() || null,
+          phone: address.phone?.replace(/\D/g, "").slice(-10) || null,
+          houseNumber: address.houseNumber?.trim() || null,
           street: address.street.trim(),
+          area: address.area?.trim() || null,
+          district: address.district?.trim() || null,
           landmark: address.landmark?.trim() || null,
           city: address.city.trim(),
           state: address.state.trim(),
@@ -213,6 +236,10 @@ export async function addUserAddress(
           longitude: address.longitude ?? null,
           geocodingProvider: address.geocodingProvider || null,
           providerLocationId: address.providerLocationId?.slice(0, 100) || null,
+          googlePlaceId: address.googlePlaceId?.slice(0, 100) || null,
+          locationSource: address.locationSource || null,
+          mapsUrl: address.mapsUrl || null,
+          deliveryInstructions: address.deliveryInstructions?.trim() || null,
           isDefault,
         },
       });
@@ -222,7 +249,12 @@ export async function addUserAddress(
       address: {
         id: created.id,
         label: created.label as AddressData["label"],
+        recipientName: created.recipientName,
+        phone: created.phone,
+        houseNumber: created.houseNumber,
         street: created.street,
+        area: created.area,
+        district: created.district,
         landmark: created.landmark,
         city: created.city,
         state: created.state,
@@ -232,6 +264,10 @@ export async function addUserAddress(
         longitude: created.longitude,
         geocodingProvider: created.geocodingProvider,
         providerLocationId: created.providerLocationId,
+        googlePlaceId: created.googlePlaceId,
+        locationSource: created.locationSource,
+        mapsUrl: created.mapsUrl,
+        deliveryInstructions: created.deliveryInstructions,
         isDefault: created.isDefault,
       },
     };
@@ -273,7 +309,12 @@ export async function updateUserAddress(
       where: { id: addressId, userId: auth.userId },
       data: {
         label: address.label || "Home",
+        recipientName: address.recipientName?.trim() || null,
+        phone: address.phone?.replace(/\D/g, "").slice(-10) || null,
+        houseNumber: address.houseNumber?.trim() || null,
         street: address.street.trim(),
+        area: address.area?.trim() || null,
+        district: address.district?.trim() || null,
         landmark: address.landmark?.trim() || null,
         city: address.city.trim(),
         state: address.state.trim(),
@@ -283,6 +324,10 @@ export async function updateUserAddress(
         longitude: address.longitude ?? null,
         geocodingProvider: address.geocodingProvider || null,
         providerLocationId: address.providerLocationId?.slice(0, 100) || null,
+        googlePlaceId: address.googlePlaceId?.slice(0, 100) || null,
+        locationSource: address.locationSource || null,
+        mapsUrl: address.mapsUrl || null,
+        deliveryInstructions: address.deliveryInstructions?.trim() || null,
       },
     });
     return { success: true };

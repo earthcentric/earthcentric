@@ -10,13 +10,13 @@ export interface LocationResult {
   postalCode: string;
   country: string;
   providerLocationId: string | null;
-  provider: "Nominatim";
+  provider: "Google_Geocoding" | "Google_Places" | "Nominatim";
 }
 
 export interface RoadRoute {
   distanceKm: number;
   durationMinutes: number;
-  provider: "OSRM";
+  provider: "Google_Routes" | "OSRM";
 }
 
 interface NominatimResult {
@@ -25,6 +25,93 @@ interface NominatimResult {
   lon: string;
   display_name: string;
   address?: Record<string, string>;
+}
+
+export interface GooglePlacePrediction {
+  placeId: string;
+  text: string;
+}
+
+export async function searchGooglePlaces(query: string): Promise<GooglePlacePrediction[]> {
+  const normalizedQuery = query.trim();
+  if (normalizedQuery.length < 3 || normalizedQuery.length > 200) {
+    throw new Error("Enter at least 3 characters to search for a place.");
+  }
+  const key = process.env.GOOGLE_MAPS_SERVER_API_KEY;
+  if (!key) throw new Error("Google Maps server credentials are not configured.");
+  const response = await fetch("https://places.googleapis.com/v1/places:autocomplete", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Goog-Api-Key": key,
+    },
+    body: JSON.stringify({
+      input: normalizedQuery,
+      regionCode: "IN",
+      languageCode: "en",
+      includeRegionCodes: ["IN"],
+    }),
+    signal: AbortSignal.timeout(8000),
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error(`Google Places returned HTTP ${response.status}.`);
+  const payload = await response.json() as {
+    suggestions?: Array<{
+      placePrediction?: { place?: string; placeId?: string; text?: { text?: string } };
+    }>;
+  };
+  return (payload.suggestions || [])
+    .map((suggestion) => {
+      const prediction = suggestion.placePrediction;
+      const placeId = prediction?.placeId || prediction?.place?.replace(/^places\//, "");
+      const text = prediction?.text?.text;
+      return placeId && text ? { placeId, text } : null;
+    })
+    .filter((entry): entry is GooglePlacePrediction => entry !== null)
+    .slice(0, 8);
+}
+
+export async function getGooglePlace(placeId: string): Promise<LocationResult | null> {
+  if (!/^[-A-Za-z0-9_]+$/.test(placeId)) throw new Error("The selected place is invalid.");
+  const key = process.env.GOOGLE_MAPS_SERVER_API_KEY;
+  if (!key) throw new Error("Google Maps server credentials are not configured.");
+  const response = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}?languageCode=en&regionCode=IN`, {
+    headers: {
+      "X-Goog-Api-Key": key,
+      "X-Goog-FieldMask": "id,formattedAddress,location,addressComponents",
+    },
+    signal: AbortSignal.timeout(8000),
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error(`Google Place details returned HTTP ${response.status}.`);
+  const payload = await response.json() as {
+    id?: string;
+    formattedAddress?: string;
+    location?: { latitude?: number; longitude?: number };
+    addressComponents?: Array<{ longText?: string; shortText?: string; types?: string[] }>;
+  };
+  const latitude = payload.location?.latitude;
+  const longitude = payload.location?.longitude;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+  const components = payload.addressComponents || [];
+  const component = (types: string[]) => components.find((entry) =>
+    entry.types?.some((type) => types.includes(type))
+  )?.longText || "";
+  return {
+    latitude: Number(latitude),
+    longitude: Number(longitude),
+    displayName: payload.formattedAddress || "",
+    street: [
+      component(["street_number"]),
+      component(["route"]),
+    ].filter(Boolean).join(" "),
+    city: component(["locality", "administrative_area_level_2"]),
+    state: component(["administrative_area_level_1"]),
+    postalCode: component(["postal_code"]),
+    country: component(["country"]) || "India",
+    providerLocationId: payload.id || placeId,
+    provider: "Google_Places",
+  };
 }
 
 const locationCache = new Map<string, { expiresAt: number; value: LocationResult }>();
@@ -95,6 +182,51 @@ export async function geocodeAddress(query: string): Promise<LocationResult | nu
   const cached = locationCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
 
+  const googleKey = process.env.GOOGLE_MAPS_SERVER_API_KEY;
+  if (googleKey) {
+    const url = new URL("https://maps.googleapis.com/maps/api/geocode/json");
+    url.searchParams.set("address", `${normalizedQuery}, India`);
+    url.searchParams.set("key", googleKey);
+    url.searchParams.set("region", "in");
+    const response = await fetch(url, { signal: AbortSignal.timeout(8000), cache: "no-store" });
+    if (!response.ok) throw new Error(`Google Geocoding returned HTTP ${response.status}.`);
+    const payload = await response.json() as {
+      status?: string;
+      results?: Array<{
+        place_id?: string;
+        formatted_address?: string;
+        geometry?: { location?: { lat?: number; lng?: number } };
+        address_components?: Array<{ long_name?: string; types?: string[] }>;
+      }>;
+    };
+    const result = payload.results?.[0];
+    const lat = result?.geometry?.location?.lat;
+    const lng = result?.geometry?.location?.lng;
+    if (payload.status === "OK" && result && Number.isFinite(lat) && Number.isFinite(lng)) {
+      const components = result.address_components || [];
+      const component = (types: string[]) => components.find((entry) =>
+        entry.types?.some((type) => types.includes(type))
+      )?.long_name || "";
+      const location: LocationResult = {
+        latitude: Number(lat),
+        longitude: Number(lng),
+        displayName: result.formatted_address || normalizedQuery,
+        street: [
+          component(["street_number"]),
+          component(["route"]),
+        ].filter(Boolean).join(" "),
+        city: component(["locality", "administrative_area_level_2"]),
+        state: component(["administrative_area_level_1"]),
+        postalCode: component(["postal_code"]),
+        country: component(["country"]) || "India",
+        providerLocationId: result.place_id || null,
+        provider: "Google_Geocoding",
+      };
+      locationCache.set(cacheKey, { expiresAt: Date.now() + 30 * 60 * 1000, value: location });
+      return location;
+    }
+  }
+
   const url = new URL("/search", "https://nominatim.openstreetmap.org");
   url.searchParams.set("q", normalizedQuery);
   url.searchParams.set("format", "jsonv2");
@@ -117,6 +249,48 @@ export async function reverseGeocode(latitude: number, longitude: number): Promi
   const cacheKey = `reverse:${latitude.toFixed(5)},${longitude.toFixed(5)}`;
   const cached = locationCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
+
+  const googleKey = process.env.GOOGLE_MAPS_SERVER_API_KEY;
+  if (googleKey) {
+    const url = new URL("https://maps.googleapis.com/maps/api/geocode/json");
+    url.searchParams.set("latlng", `${latitude},${longitude}`);
+    url.searchParams.set("key", googleKey);
+    url.searchParams.set("region", "in");
+    const response = await fetch(url, { signal: AbortSignal.timeout(8000), cache: "no-store" });
+    if (!response.ok) throw new Error(`Google Geocoding returned HTTP ${response.status}.`);
+    const payload = await response.json() as {
+      status?: string;
+      results?: Array<{
+        place_id?: string;
+        formatted_address?: string;
+        address_components?: Array<{ long_name?: string; types?: string[] }>;
+      }>;
+    };
+    const result = payload.results?.[0];
+    if (payload.status === "OK" && result) {
+      const components = result.address_components || [];
+      const component = (types: string[]) => components.find((entry) =>
+        entry.types?.some((type) => types.includes(type))
+      )?.long_name || "";
+      const location: LocationResult = {
+        latitude,
+        longitude,
+        displayName: result.formatted_address || "",
+        street: [
+          component(["street_number"]),
+          component(["route"]),
+        ].filter(Boolean).join(" "),
+        city: component(["locality", "administrative_area_level_2"]),
+        state: component(["administrative_area_level_1"]),
+        postalCode: component(["postal_code"]),
+        country: component(["country"]) || "India",
+        providerLocationId: result.place_id || null,
+        provider: "Google_Geocoding",
+      };
+      locationCache.set(cacheKey, { expiresAt: Date.now() + 30 * 60 * 1000, value: location });
+      return location;
+    }
+  }
 
   const url = new URL("/reverse", "https://nominatim.openstreetmap.org");
   url.searchParams.set("lat", String(latitude));
@@ -146,28 +320,47 @@ export async function getRoadRoute(
   const cached = routeCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
 
-  const base = (process.env.OSRM_BASE_URL || "https://router.project-osrm.org/route/v1/driving").replace(/\/+$/, "");
-  const url = new URL(
-    `${from.longitude},${from.latitude};${to.longitude},${to.latitude}`,
-    `${base}/`
-  );
-  url.searchParams.set("overview", "false");
-  url.searchParams.set("steps", "false");
-  const response = await fetch(url, { signal: AbortSignal.timeout(8000), cache: "no-store" });
-  if (!response.ok) throw new Error(`Routing provider returned HTTP ${response.status}.`);
-  const payload = await response.json() as {
-    code?: string;
-    routes?: Array<{ distance?: number; duration?: number }>;
-  };
-  const route = payload.routes?.[0];
-  if (payload.code !== "Ok" || !route || !Number.isFinite(route.distance) || !Number.isFinite(route.duration)) {
+  const googleKey = process.env.GOOGLE_MAPS_SERVER_API_KEY;
+  if (!googleKey) {
+    throw new Error("Google Maps Routes is not configured. Shipping quotes require a configured server-side Google Maps key.");
+  }
+  if (googleKey) {
+    const response = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": googleKey,
+        "X-Goog-FieldMask": "routes.distanceMeters,routes.duration",
+      },
+      body: JSON.stringify({
+        origin: { location: { latLng: { latitude: from.latitude, longitude: from.longitude } } },
+        destination: { location: { latLng: { latitude: to.latitude, longitude: to.longitude } } },
+        travelMode: "DRIVE",
+        routingPreference: "TRAFFIC_UNAWARE",
+        units: "METRIC",
+      }),
+      signal: AbortSignal.timeout(10000),
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error(`Google Routes returned HTTP ${response.status}.`);
+    const payload = await response.json() as {
+      routes?: Array<{ distanceMeters?: number; duration?: string }>;
+    };
+    const route = payload.routes?.[0];
+    if (route && Number.isFinite(route.distanceMeters)) {
+      const durationSeconds = route.duration?.endsWith("s")
+        ? Number(route.duration.slice(0, -1))
+        : 0;
+      const result: RoadRoute = {
+        distanceKm: Number(route.distanceMeters) / 1000,
+        durationMinutes: Number.isFinite(durationSeconds) ? durationSeconds / 60 : 0,
+        provider: "Google_Routes",
+      };
+      routeCache.set(cacheKey, { expiresAt: Date.now() + 30 * 60 * 1000, value: result });
+      return result;
+    }
     return null;
   }
-  const result: RoadRoute = {
-    distanceKm: Number(route.distance) / 1000,
-    durationMinutes: Number(route.duration) / 60,
-    provider: "OSRM",
-  };
-  routeCache.set(cacheKey, { expiresAt: Date.now() + CACHE_DURATION_MS, value: result });
-  return result;
+
+  return null;
 }

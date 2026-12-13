@@ -13,7 +13,8 @@ export interface SelectedLocation {
   postalCode: string;
   country: string;
   providerLocationId: string | null;
-  provider: "Nominatim" | null;
+  provider: "Google_Geocoding" | "Google_Places" | "Nominatim" | null;
+  locationSource?: "BROWSER_GPS" | "USER_ENTERED" | "USER_SELECTED_MAP_POINT" | "GOOGLE_PLACE" | "GOOGLE_GEOCODING" | "OTHER_SUPPORTED_SOURCE";
 }
 
 interface LocationPickerProps {
@@ -21,198 +22,235 @@ interface LocationPickerProps {
   longitude?: number | null;
   onSelect: (location: SelectedLocation) => void;
   className?: string;
+  allowCurrentLocation?: boolean;
 }
 
-const TILE_URL =
-  process.env.NEXT_PUBLIC_OSM_TILE_URL || "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+declare global {
+  interface Window {
+    google?: typeof google;
+  }
+}
 
-export function LocationPicker({ latitude, longitude, onSelect, className = "" }: LocationPickerProps) {
+function loadGoogleMaps(apiKey: string): Promise<void> {
+  if (window.google?.maps) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>("script[data-earthcentric-google-maps]");
+    if (existing) {
+      existing.addEventListener("load", () => resolve(), { once: true });
+      existing.addEventListener("error", () => reject(new Error("Google Maps could not be loaded.")), { once: true });
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey)}&loading=async&v=weekly`;
+    script.async = true;
+    script.defer = true;
+    script.dataset.earthcentricGoogleMaps = "true";
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("Google Maps could not be loaded."));
+    document.head.appendChild(script);
+  });
+}
+
+export function LocationPicker({
+  latitude,
+  longitude,
+  onSelect,
+  className = "",
+  allowCurrentLocation = false,
+}: LocationPickerProps) {
   const mapElement = useRef<HTMLDivElement>(null);
-  const mapRef = useRef<import("leaflet").Map | null>(null);
-  const markerRef = useRef<import("leaflet").CircleMarker | null>(null);
+  const mapRef = useRef<google.maps.Map | null>(null);
   const onSelectRef = useRef(onSelect);
+  const reverseTimer = useRef<number | null>(null);
+  const reverseRequest = useRef(0);
   const initialLocation = useRef({ latitude, longitude });
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
+  const [gpsBusy, setGpsBusy] = useState(false);
   const [error, setError] = useState("");
-  const [providerConsent, setProviderConsent] = useState(false);
+  const [suggestions, setSuggestions] = useState<Array<{ placeId: string; text: string }>>([]);
 
   useEffect(() => {
     onSelectRef.current = onSelect;
   }, [onSelect]);
 
   useEffect(() => {
-    if (!providerConsent) return;
-    let disposed = false;
-    let map: import("leaflet").Map | null = null;
-    let marker: import("leaflet").CircleMarker | null = null;
+    const apiKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY;
+    if (!apiKey || !mapElement.current) return;
 
-    void import("leaflet").then((L) => {
-      if (disposed || !mapElement.current) return;
-      const { latitude: initialLatitude, longitude: initialLongitude } = initialLocation.current;
-      const start = initialLatitude !== null && initialLatitude !== undefined &&
-        initialLongitude !== null && initialLongitude !== undefined
-        ? [initialLatitude, initialLongitude] as [number, number]
-        : [20.5937, 78.9629] as [number, number];
-      map = L.map(mapElement.current, { scrollWheelZoom: false }).setView(start, initialLatitude ? 14 : 5);
-      L.tileLayer(TILE_URL, {
-        maxZoom: 19,
-        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-      }).addTo(map);
+    let disposed = false;
+    void loadGoogleMaps(apiKey).then(() => {
+      if (disposed || !mapElement.current || !window.google?.maps) return;
+      const start = initialLocation.current.latitude != null && initialLocation.current.longitude != null
+        ? { lat: initialLocation.current.latitude, lng: initialLocation.current.longitude }
+        : { lat: 20.5937, lng: 78.9629 };
+      const map = new window.google.maps.Map(mapElement.current, {
+        center: start,
+        zoom: initialLocation.current.latitude != null && initialLocation.current.longitude != null ? 15 : 5,
+        mapTypeControl: false,
+        streetViewControl: false,
+        fullscreenControl: false,
+        gestureHandling: "greedy",
+      });
       mapRef.current = map;
 
-      const placeMarker = (lat: number, lon: number) => {
-        marker?.remove();
-        marker = L.circleMarker([lat, lon], {
-          radius: 8,
-          color: "#fff",
-          weight: 3,
-          fillColor: "#2d5a40",
-          fillOpacity: 1,
-        }).addTo(map!);
-        markerRef.current = marker;
+      const reverseGeocodeCenter = () => {
+        const center = map.getCenter();
+        if (!center) return;
+        if (reverseTimer.current) window.clearTimeout(reverseTimer.current);
+        reverseTimer.current = window.setTimeout(async () => {
+          const requestId = ++reverseRequest.current;
+          const lat = Number(center.lat().toFixed(6));
+          const lng = Number(center.lng().toFixed(6));
+          try {
+            const response = await fetch("/api/location/geocode", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode: "reverse", latitude: lat, longitude: lng }),
+            });
+            if (!response.ok) throw new Error("Google reverse geocoding failed.");
+            const result = await response.json() as SelectedLocation;
+            if (requestId === reverseRequest.current) {
+              onSelectRef.current({ ...result, locationSource: "USER_SELECTED_MAP_POINT" });
+            }
+          } catch {
+            if (requestId === reverseRequest.current) {
+              onSelectRef.current({
+                latitude: lat,
+                longitude: lng,
+                displayName: "",
+                street: "",
+                city: "",
+                state: "",
+                postalCode: "",
+                country: "India",
+                providerLocationId: null,
+                provider: null,
+                locationSource: "USER_SELECTED_MAP_POINT",
+              });
+            }
+          }
+        }, 700);
       };
 
-      if (initialLatitude !== null && initialLatitude !== undefined &&
-          initialLongitude !== null && initialLongitude !== undefined) {
-        placeMarker(initialLatitude, initialLongitude);
-      }
-
-      map.on("click", async (event) => {
-        const lat = Number(event.latlng.lat.toFixed(6));
-        const lon = Number(event.latlng.lng.toFixed(6));
-        placeMarker(lat, lon);
-        if (!providerConsent) {
-          onSelectRef.current({
-            latitude: lat,
-            longitude: lon,
-            displayName: "",
-            street: "",
-            city: "",
-            state: "",
-            postalCode: "",
-            country: "India",
-            providerLocationId: null,
-            provider: null,
-          });
-          return;
-        }
-        try {
-          const response = await fetch("/api/location/geocode", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ mode: "reverse", latitude: lat, longitude: lon }),
-          });
-          if (response.ok) {
-            const result = await response.json() as SelectedLocation;
-            onSelectRef.current(result);
-          } else {
-            onSelectRef.current({
-              latitude: lat,
-              longitude: lon,
-              displayName: "",
-              street: "",
-              city: "",
-              state: "",
-              postalCode: "",
-              country: "India",
-              providerLocationId: null,
-              provider: null,
-            });
-          }
-        } catch {
-          onSelectRef.current({
-            latitude: lat,
-            longitude: lon,
-            displayName: "",
-            street: "",
-            city: "",
-            state: "",
-            postalCode: "",
-            country: "India",
-            providerLocationId: null,
-            provider: null,
-          });
-        }
-      });
-
-      window.setTimeout(() => map?.invalidateSize(), 100);
+      map.addListener("idle", reverseGeocodeCenter);
     }).catch((loadError: unknown) => {
-      console.error("Could not load Leaflet:", loadError);
-      setError("The map could not be loaded. You can still enter the address manually.");
+      setError(loadError instanceof Error ? loadError.message : "Google Maps could not be loaded.");
     });
 
     return () => {
       disposed = true;
-      map?.remove();
+      if (reverseTimer.current) window.clearTimeout(reverseTimer.current);
       mapRef.current = null;
-      markerRef.current = null;
     };
-  }, [providerConsent]);
+  }, []);
 
   useEffect(() => {
-    if (latitude == null || longitude == null || !mapRef.current) return;
-    void import("leaflet").then((L) => {
-      const map = mapRef.current;
-      if (!map) return;
-      map.setView([latitude, longitude], 14);
-      markerRef.current?.remove();
-      markerRef.current = L.circleMarker([latitude, longitude], {
-        radius: 8,
-        color: "#fff",
-        weight: 3,
-        fillColor: "#2d5a40",
-        fillOpacity: 1,
-      }).addTo(map);
-    });
+    if (!mapRef.current || latitude == null || longitude == null) return;
+    mapRef.current.panTo({ lat: latitude, lng: longitude });
   }, [latitude, longitude]);
 
-  const handleSearch = async () => {
-    if (!providerConsent) {
-      setError("Please consent before sending this address to the configured geocoding provider.");
-      return;
-    }
-    if (query.trim().length < 5) {
-      setError("Enter at least 5 characters to search for a place.");
-      return;
-    }
+  const handleSearch = async (placeId?: string) => {
     setBusy(true);
     setError("");
     try {
+      if (placeId) {
+        const response = await fetch("/api/location/geocode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "place", placeId }),
+        });
+        const result = await response.json() as SelectedLocation | { error?: string };
+        if (!response.ok || !("latitude" in result)) {
+          setError("error" in result ? result.error || "No location found." : "No location found.");
+          return;
+        }
+        mapRef.current?.panTo({ lat: result.latitude, lng: result.longitude });
+        mapRef.current?.setZoom(16);
+        onSelectRef.current({ ...result, locationSource: "GOOGLE_PLACE" });
+        setSuggestions([]);
+        return;
+      }
+      if (query.trim().length < 3) {
+        setError("Enter at least 3 characters to search.");
+        return;
+      }
       const response = await fetch("/api/location/geocode", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: query.trim() }),
+        body: JSON.stringify({ mode: "places", query: query.trim() }),
       });
-      const result = await response.json() as SelectedLocation | { error?: string };
-      if (!response.ok || !("latitude" in result)) {
-        setError("error" in result ? result.error || "No location found." : "No location found.");
+      const result = await response.json() as
+        | { suggestions: Array<{ placeId: string; text: string }> }
+        | { error?: string };
+      if (!response.ok || !("suggestions" in result)) {
+        setError("error" in result ? result.error || "Place search is unavailable." : "Place search is unavailable.");
         return;
       }
-      const map = mapRef.current;
-      if (map) {
-        map.setView([result.latitude, result.longitude], 15);
-        const L = await import("leaflet");
-        markerRef.current?.remove();
-        markerRef.current = L.circleMarker([result.latitude, result.longitude], {
-          radius: 8,
-          color: "#fff",
-          weight: 3,
-          fillColor: "#2d5a40",
-          fillOpacity: 1,
-        }).addTo(map);
-      }
-      onSelectRef.current(result);
-    } catch (searchError) {
-      console.error("Geocoding request failed:", searchError);
-      setError("Address search is unavailable. You can continue with manual entry.");
+      setSuggestions(result.suggestions);
+    } catch {
+      setError("Place search is unavailable. You can continue with manual entry.");
     } finally {
       setBusy(false);
     }
   };
 
+  const useCurrentLocation = () => {
+    if (!navigator.geolocation) {
+      setError("Browser location is unavailable. Enter the address manually.");
+      return;
+    }
+    setGpsBusy(true);
+    setError("");
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const lat = position.coords.latitude;
+        const lng = position.coords.longitude;
+        mapRef.current?.panTo({ lat, lng });
+        mapRef.current?.setZoom(16);
+        onSelectRef.current({
+          latitude: lat,
+          longitude: lng,
+          displayName: "",
+          street: "",
+          city: "",
+          state: "",
+          postalCode: "",
+          country: "India",
+          providerLocationId: null,
+          provider: null,
+          locationSource: "BROWSER_GPS",
+        });
+        setGpsBusy(false);
+      },
+      (positionError) => {
+        const messages: Record<number, string> = {
+          1: "Location permission was denied. Enter the address manually.",
+          2: "Your location is unavailable. Enter the address manually.",
+          3: "Location request timed out. Enter the address manually.",
+        };
+        setError(messages[positionError.code] || "Location could not be detected.");
+        setGpsBusy(false);
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 }
+    );
+  };
+
+  const apiKeyConfigured = Boolean(process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY);
+
   return (
     <div className={`space-y-2 ${className}`}>
+      {allowCurrentLocation && (
+        <button
+          type="button"
+          onClick={useCurrentLocation}
+          disabled={gpsBusy}
+          className="w-full rounded-lg border border-[#C8D8C0] bg-white px-3 py-2 text-xs font-semibold text-[#2D5A40]"
+        >
+          {gpsBusy ? <Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" /> : <MapPin className="mr-1 inline h-3.5 w-3.5" />}
+          Use current location
+        </button>
+      )}
       <div className="flex gap-2">
         <input
           value={query}
@@ -236,26 +274,33 @@ export function LocationPicker({ latitude, longitude, onSelect, className = "" }
           Search
         </button>
       </div>
-      <label className="flex items-start gap-2 text-[11px] text-muted-foreground">
-        <input
-          type="checkbox"
-          checked={providerConsent}
-          onChange={(event) => setProviderConsent(event.target.checked)}
-          className="mt-0.5"
-        />
-        <span>
-          I consent to sending the address or selected map coordinates to the configured geocoding provider to look up this location. Map tiles are provided by the configured tile service.
-        </span>
-      </label>
+      {suggestions.length > 0 && (
+        <div className="overflow-hidden rounded-lg border border-[#C8D8C0] bg-white">
+          {suggestions.map((suggestion) => (
+            <button
+              key={suggestion.placeId}
+              type="button"
+              onClick={() => void handleSearch(suggestion.placeId)}
+              className="block w-full border-b border-[#E5EEE2] px-3 py-2 text-left text-xs last:border-0 hover:bg-[#F5F9F5]"
+            >
+              {suggestion.text}
+            </button>
+          ))}
+        </div>
+      )}
       {error && <p className="text-xs text-amber-700">{error}</p>}
       <div className="relative overflow-hidden rounded-xl border border-[#C8D8C0]">
         <div ref={mapElement} className="h-64 w-full" aria-label="Select a location on the map" />
-        <div className="pointer-events-none absolute bottom-2 left-2 z-[500] rounded-md bg-white/90 px-2 py-1 text-[10px] text-slate-600 shadow">
-          <MapPin className="mr-1 inline h-3 w-3" />Click map to place a pin
-        </div>
+        {apiKeyConfigured && (
+          <div className="pointer-events-none absolute left-1/2 top-1/2 z-[500] -translate-x-1/2 -translate-y-full">
+            <MapPin className="h-8 w-8 fill-[#2D5A40] text-white drop-shadow" />
+          </div>
+        )}
       </div>
       <p className="text-[10px] text-muted-foreground">
-        Map data &copy; OpenStreetMap contributors. Address search is an explicit request; no continuous autocomplete is used.
+        {apiKeyConfigured
+          ? "Map data © Google. Address lookup and route calculations use Google Maps Platform."
+          : "Google Maps credentials are not configured. The address form remains available for manual entry."}
       </p>
     </div>
   );

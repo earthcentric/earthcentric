@@ -13,6 +13,7 @@ import { reverseGeocode } from "@/lib/location-services";
 
 export interface WarehouseInput {
   address: string;
+  warehouseName?: string | null;
   street: string;
   landmark?: string | null;
   postalCode: string;
@@ -23,6 +24,8 @@ export interface WarehouseInput {
   longitude?: number | null;
   providerLocationId?: string | null;
   geocodingProvider?: string | null;
+  googlePlaceId?: string | null;
+  locationSource?: string | null;
 }
 
 export async function getCheckoutShippingQuote(
@@ -201,7 +204,7 @@ export async function saveSellerWarehouse(
     return { success: false, error: "The warehouse coordinates are invalid." };
   }
   if (hasLatitude) {
-    if (input.geocodingProvider !== "Nominatim") {
+    if (!["Google_Geocoding", "Google_Places", "Nominatim"].includes(input.geocodingProvider || "")) {
       return { success: false, error: "Warehouse map coordinates must be verified by the configured geocoding provider." };
     }
     const existing = await db.warehouseLocation.findUnique({
@@ -232,7 +235,7 @@ export async function saveSellerWarehouse(
       }
     }
   }
-  if (input.geocodingProvider && input.geocodingProvider !== "Nominatim") {
+  if (input.geocodingProvider && !["Google_Geocoding", "Google_Places", "Nominatim"].includes(input.geocodingProvider)) {
     return { success: false, error: "Unsupported warehouse geocoding provider." };
   }
 
@@ -241,6 +244,7 @@ export async function saveSellerWarehouse(
       where: { sellerId: identity.sellerId },
       create: {
         sellerId: identity.sellerId,
+        warehouseName: input.warehouseName?.trim() || null,
         address: input.address.trim(),
         street: input.street.trim(),
         landmark: input.landmark?.trim() || null,
@@ -252,8 +256,11 @@ export async function saveSellerWarehouse(
         longitude: hasLongitude ? input.longitude! : null,
         geocodingProvider: input.geocodingProvider || null,
         providerLocationId: input.providerLocationId?.slice(0, 100) || null,
+        googlePlaceId: input.googlePlaceId?.slice(0, 100) || null,
+        locationSource: input.locationSource || null,
       },
       update: {
+        warehouseName: input.warehouseName?.trim() || null,
         address: input.address.trim(),
         street: input.street.trim(),
         landmark: input.landmark?.trim() || null,
@@ -265,6 +272,8 @@ export async function saveSellerWarehouse(
         longitude: hasLongitude ? input.longitude! : null,
         geocodingProvider: input.geocodingProvider || null,
         providerLocationId: input.providerLocationId?.slice(0, 100) || null,
+        googlePlaceId: input.googlePlaceId?.slice(0, 100) || null,
+        locationSource: input.locationSource || null,
         isActive: true,
       },
     });
