@@ -159,10 +159,16 @@ export default clerkMiddleware(async (auth, request) => {
   }
 
   return NextResponse.next();
+}, {
+  frontendApiProxy: {
+    enabled: true,
+    path: "/__clerk",
+  },
 });
 
 export const config = {
   matcher: [
+    "/__clerk/:path*",
     "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
 };
