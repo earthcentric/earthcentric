@@ -31,24 +31,49 @@ declare global {
   }
 }
 
-function loadGoogleMaps(apiKey: string): Promise<void> {
-  if (window.google?.maps) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const existing = document.querySelector<HTMLScriptElement>("script[data-earthcentric-google-maps]");
-    if (existing) {
-      existing.addEventListener("load", () => resolve(), { once: true });
-      existing.addEventListener("error", () => reject(new Error("Google Maps could not be loaded.")), { once: true });
-      return;
+let googleMapsPromise: Promise<google.maps.MapsLibrary> | null = null;
+
+function loadGoogleMaps(apiKey: string): Promise<google.maps.MapsLibrary> {
+  if (!googleMapsPromise) {
+    const loadedMaps = window.google?.maps;
+    if (loadedMaps?.importLibrary) {
+      googleMapsPromise = loadedMaps.importLibrary("maps");
+      return googleMapsPromise;
     }
-    const script = document.createElement("script");
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey)}&loading=async&v=weekly`;
-    script.async = true;
-    script.defer = true;
-    script.dataset.earthcentricGoogleMaps = "true";
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error("Google Maps could not be loaded."));
-    document.head.appendChild(script);
-  });
+
+    googleMapsPromise = new Promise<void>((resolve, reject) => {
+      const existing = document.querySelector<HTMLScriptElement>("script[data-earthcentric-google-maps]");
+      if (existing?.dataset.loaded === "true") {
+        resolve();
+        return;
+      }
+
+      const script = existing || document.createElement("script");
+      script.addEventListener("load", () => {
+        script.dataset.loaded = "true";
+        resolve();
+      }, { once: true });
+      script.addEventListener("error", () => reject(new Error("Google Maps could not be loaded.")), { once: true });
+
+      if (!existing) {
+        script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey)}&loading=async&v=weekly`;
+        script.async = true;
+        script.defer = true;
+        script.dataset.earthcentricGoogleMaps = "true";
+        document.head.appendChild(script);
+      }
+    }).then(async () => {
+      const maps = window.google?.maps;
+      if (!maps?.importLibrary) {
+        throw new Error("Google Maps loaded without its Maps library. Check the Maps JavaScript API key and API access.");
+      }
+      return maps.importLibrary("maps");
+    }).catch((error: unknown) => {
+      googleMapsPromise = null;
+      throw error;
+    });
+  }
+  return googleMapsPromise;
 }
 
 export function LocationPicker({
@@ -79,12 +104,12 @@ export function LocationPicker({
     if (!apiKey || !mapElement.current) return;
 
     let disposed = false;
-    void loadGoogleMaps(apiKey).then(() => {
+    void loadGoogleMaps(apiKey).then((mapsLibrary) => {
       if (disposed || !mapElement.current || !window.google?.maps) return;
       const start = initialLocation.current.latitude != null && initialLocation.current.longitude != null
         ? { lat: initialLocation.current.latitude, lng: initialLocation.current.longitude }
         : { lat: 20.5937, lng: 78.9629 };
-      const map = new window.google.maps.Map(mapElement.current, {
+      const map = new mapsLibrary.Map(mapElement.current, {
         center: start,
         zoom: initialLocation.current.latitude != null && initialLocation.current.longitude != null ? 15 : 5,
         mapTypeControl: false,
