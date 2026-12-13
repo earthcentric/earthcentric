@@ -33,6 +33,7 @@ import {
 import { validateGSTIN, validateIndianMobile, validateGstAndPhone } from "@/lib/gstin";
 import { quoteSellerShipments } from "@/lib/shipping";
 import { calculateCheckoutLine } from "@/lib/checkout-pricing";
+import { trackCheckoutInitiated, resolveAbandonedCheckout } from "@/actions/checkout-tracking";
 
 const CANCELLATION_WINDOW_HOURS = 72; // 3 days (72 hours) duration cancellation policy
 
@@ -218,6 +219,9 @@ export async function createOrder(data: {
   if (!auth.authorized || !auth.userId || !auth.email) {
     return { success: false, error: "Please sign in with a verified buyer account before checking out." };
   }
+  if (auth.role === "BUYER" && !auth.buyerOnboardingCompleted) {
+    return { success: false, error: "Mandatory mobile and OTP verification required before checking out." };
+  }
   if (typeof data.checkoutRequestId !== "string" ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(data.checkoutRequestId)) {
     return { success: false, error: "This checkout request is invalid. Refresh checkout and try again." };
@@ -231,7 +235,7 @@ export async function createOrder(data: {
 
   const buyer = await db.user.findUnique({
     where: { id: auth.userId },
-    select: { id: true, email: true, name: true, phone: true },
+    select: { id: true, email: true, name: true, phone: true, mobileNumber: true, role: true, gstStatus: true, gstin: true },
   });
   if (!buyer) {
     return { success: false, error: "Your account could not be verified. Please sign in again." };
@@ -255,24 +259,43 @@ export async function createOrder(data: {
 
   const orderId = `ord-${randomUUID()}`;
 
-  // Requirement 2 & 6: Bulk Box & GST Validation
+  // Requirement: Bulk Box & GST Validation
+  // Single box per product is allowed without GST details.
+  // 2 or more boxes of any product requires valid GSTIN and phone number.
   const hasBulkBoxes = data.items.some((it) => Number(it.quantity) >= 2);
-  const gstinCheck = validateGSTIN(data.gstin);
-  if (!gstinCheck.isValid) {
-    return {
-      success: false,
-      error: gstinCheck.error || "GSTIN and registered mobile number are required to unlock bulk pricing. Please verify your details to view the price for additional boxes.",
-    };
-  }
-  const validatedGstin = gstinCheck.normalizedGstin!;
+  let validatedGstin: string | undefined = undefined;
 
   if (hasBulkBoxes) {
-    const phoneCheck = validateIndianMobile(data.userPhone);
+    const rawGstin = data.gstin || buyer?.gstin;
+    const rawPhone = data.userPhone || buyer?.phone || buyer?.mobileNumber;
+
+    if (!rawGstin) {
+      return {
+        success: false,
+        error: "GSTIN and registered phone number are required for bulk orders of 2 or more boxes.",
+      };
+    }
+
+    const gstinCheck = validateGSTIN(rawGstin);
+    if (!gstinCheck.isValid) {
+      return {
+        success: false,
+        error: gstinCheck.error || "Valid 15-character GSTIN is required for orders of 2 or more boxes.",
+      };
+    }
+    validatedGstin = gstinCheck.normalizedGstin!;
+
+    const phoneCheck = validateIndianMobile(rawPhone);
     if (!phoneCheck.isValid) {
       return {
         success: false,
-        error: phoneCheck.error || "GSTIN and registered mobile number are required to unlock bulk pricing. Please verify your details to view the price for additional boxes.",
+        error: phoneCheck.error || "A valid 10-digit registered mobile number is required for bulk orders.",
       };
+    }
+  } else if (data.gstin || buyer?.gstin) {
+    const optionalGstinCheck = validateGSTIN(data.gstin || buyer?.gstin);
+    if (optionalGstinCheck.isValid) {
+      validatedGstin = optionalGstinCheck.normalizedGstin;
     }
   }
 
@@ -515,6 +538,21 @@ export async function createOrder(data: {
       index++;
     }
 
+    // Track checkout initiation for Customer Feedback executive portal
+    await trackCheckoutInitiated({
+      userId: buyer.id,
+      checkoutRequestId: data.checkoutRequestId,
+      totalAmount: payableTotal,
+      items: verifiedItems.map((v) => ({
+        productId: v.productId,
+        name: v.name,
+        price: v.price,
+        quantity: v.quantity,
+        imageUrl: v.image,
+        sellerId: v.sellerId,
+      })),
+    }).catch((err) => console.error("trackCheckoutInitiated warning:", err));
+
     const firstOrder = createdOrders[0];
     const formattedOrder: OrderDetail = {
       id: firstOrder.id,
@@ -690,6 +728,11 @@ export async function confirmOrderPayment(
         },
       });
     }
+
+    // Mark checkout as resolved (exclude from abandoned checkouts)
+    await resolveAbandonedCheckout(orderId).catch((err) =>
+      console.error("resolveAbandonedCheckout warning:", err)
+    );
 
     const dbOrder = await db.order.findUnique({
       where: { id: orderId },

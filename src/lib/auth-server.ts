@@ -2,7 +2,7 @@ import db from "@/lib/db";
 import { cookies } from "next/headers";
 import { auth, currentUser } from "@clerk/nextjs/server";
 import { getVerifiedClerkIdentity } from "@/lib/clerk-identity";
-import { isConfiguredSellerEmail, isSuperAdminEmail } from "@/lib/account-roles";
+import { isConfiguredSellerEmail, isSuperAdminEmail, isWorkerEmail } from "@/lib/account-roles";
 import { verifyEarthcentricSession } from "@/lib/session-token";
 
 const MOCK_SELLER_ID = "cmvcbbtm80001txgw8dd0r3lk";
@@ -39,11 +39,15 @@ export interface AuthenticatedUserResult {
   email?: string;
   role?: string;
   sellerId?: string;
+  mobileNumber?: string | null;
+  mobileNumberCountryCode?: string | null;
+  mobileNumberSubmitted?: boolean;
+  buyerOnboardingCompleted?: boolean;
 }
 
 export async function verifyAuthenticatedUser(): Promise<AuthenticatedUserResult> {
   try {
-    if (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock")) {
+    if (process.env.NODE_ENV !== "production" && (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock"))) {
       const user = await getMockAuthenticatedUser();
       return user
         ? {
@@ -58,44 +62,164 @@ export async function verifyAuthenticatedUser(): Promise<AuthenticatedUserResult
 
     const clerkAuth = await auth();
     if (clerkAuth?.userId) {
-      let user = await db.user.findUnique({
-        where: { id: clerkAuth.userId },
-        select: { id: true, email: true, role: true, seller: { select: { id: true } } },
+      let primaryEmail: string | undefined = undefined;
+      let fullName: string | undefined = undefined;
+
+      try {
+        const clerkUser = await currentUser();
+        const primaryAddress =
+          clerkUser?.emailAddresses?.find((e) => e.id === clerkUser.primaryEmailAddressId) ||
+          clerkUser?.emailAddresses?.[0];
+
+        primaryEmail = primaryAddress?.emailAddress?.trim().toLowerCase();
+        fullName =
+          [clerkUser?.firstName, clerkUser?.lastName].filter(Boolean).join(" ") ||
+          clerkUser?.username ||
+          undefined;
+      } catch (clerkErr) {
+        console.warn("verifyAuthenticatedUser currentUser lookup warning:", clerkErr);
+      }
+
+      if (!primaryEmail && (clerkAuth as any).sessionClaims?.email) {
+        primaryEmail = String((clerkAuth as any).sessionClaims.email).trim().toLowerCase();
+      }
+
+      // Lookup existing user by ID or by email
+      let user = await db.user.findFirst({
+        where: {
+          OR: [
+            { id: clerkAuth.userId },
+            ...(primaryEmail ? [{ email: primaryEmail }] : []),
+          ],
+        },
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          role: true,
+          mobileNumber: true,
+          mobileNumberCountryCode: true,
+          mobileNumberSubmitted: true,
+          buyerOnboardingCompleted: true,
+          seller: { select: { id: true } },
+        },
       });
 
-      if (!user) {
-        try {
-          const clerkUser = await currentUser();
-          const primaryAddress = clerkUser?.emailAddresses?.find(
-            (e) => e.id === clerkUser.primaryEmailAddressId
-          );
-          const primaryEmail =
-            primaryAddress?.verification?.status === "verified"
-              ? primaryAddress.emailAddress.trim().toLowerCase()
-              : undefined;
+      if (!user && primaryEmail) {
+        const isSuperAdmin = isSuperAdminEmail(primaryEmail);
+        const isWorker = isWorkerEmail(primaryEmail);
+        const isConfiguredSeller = isConfiguredSellerEmail(primaryEmail);
+        const targetRole = isSuperAdmin ? "ADMIN" : isWorker ? "WORKER" : isConfiguredSeller ? "SELLER" : "BUYER";
+        const displayName = fullName || (isWorker ? "BLUE Gamer (Worker)" : "EarthCentric Buyer");
 
-          if (primaryEmail) {
-            user = await db.user.findUnique({
-              where: { email: primaryEmail },
-              select: { id: true, email: true, role: true, seller: { select: { id: true } } },
+        try {
+          user = await db.user.create({
+            data: {
+              id: clerkAuth.userId,
+              email: primaryEmail,
+              name: displayName,
+              role: targetRole,
+              emailVerified: new Date(),
+              buyerOnboardingCompleted: targetRole === "ADMIN" || targetRole === "SELLER" || targetRole === "WORKER",
+              mobileNumberSubmitted: targetRole === "ADMIN" || targetRole === "SELLER" || targetRole === "WORKER",
+            },
+            select: {
+              id: true,
+              email: true,
+              name: true,
+              role: true,
+              mobileNumber: true,
+              mobileNumberCountryCode: true,
+              mobileNumberSubmitted: true,
+              buyerOnboardingCompleted: true,
+              seller: { select: { id: true } },
+            },
+          });
+        } catch (createErr) {
+          console.warn("verifyAuthenticatedUser create fallback:", createErr);
+          user = await db.user.findUnique({
+            where: { email: primaryEmail },
+            select: {
+              id: true,
+              email: true,
+              name: true,
+              role: true,
+              mobileNumber: true,
+              mobileNumberCountryCode: true,
+              mobileNumberSubmitted: true,
+              buyerOnboardingCompleted: true,
+              seller: { select: { id: true } },
+            },
+          });
+        }
+      } else if (user) {
+        // Sync user details without modifying primary key id
+        const isSuperAdmin = isSuperAdminEmail(user.email);
+        const isWorker = isWorkerEmail(user.email);
+        const isConfiguredSeller = isConfiguredSellerEmail(user.email);
+        const targetRole = isSuperAdmin ? "ADMIN" : isWorker ? "WORKER" : isConfiguredSeller ? "SELLER" : user.role;
+
+        const needsRoleUpdate = targetRole !== user.role;
+        const needsExemptionUpdate =
+          (targetRole === "ADMIN" || targetRole === "WORKER" || targetRole === "SELLER") &&
+          (!user.buyerOnboardingCompleted || !user.mobileNumberSubmitted);
+        const needsNameUpdate = Boolean(fullName && (!user.name || user.name === "EarthCentric Buyer"));
+
+        if (needsRoleUpdate || needsExemptionUpdate || needsNameUpdate) {
+          try {
+            user = await db.user.update({
+              where: { id: user.id },
+              data: {
+                ...(needsRoleUpdate ? { role: targetRole } : {}),
+                ...(needsExemptionUpdate ? { buyerOnboardingCompleted: true, mobileNumberSubmitted: true } : {}),
+                ...(needsNameUpdate ? { name: fullName } : {}),
+                emailVerified: new Date(),
+              },
+              select: {
+                id: true,
+                email: true,
+                name: true,
+                role: true,
+                mobileNumber: true,
+                mobileNumberCountryCode: true,
+                mobileNumberSubmitted: true,
+                buyerOnboardingCompleted: true,
+                seller: { select: { id: true } },
+              },
             });
+          } catch (updateErr) {
+            console.warn("verifyAuthenticatedUser update warning:", updateErr);
           }
-        } catch (e) {
-          console.warn("verifyAuthenticatedUser currentUser lookup warning:", e);
         }
       }
 
       if (user) {
+        const isWorker = isWorkerEmail(user.email);
+        const isSuperAdmin = isSuperAdminEmail(user.email);
+        const effectiveRole = isSuperAdmin ? "ADMIN" : isWorker ? "WORKER" : user.role;
         return {
           authorized: true,
           userId: user.id,
           email: user.email,
-          role: user.role,
+          role: effectiveRole,
           sellerId: user.seller?.id,
+          mobileNumber: user.mobileNumber,
+          mobileNumberCountryCode: user.mobileNumberCountryCode,
+          mobileNumberSubmitted: isWorker || Boolean(user.mobileNumberSubmitted),
+          buyerOnboardingCompleted: isWorker || Boolean(user.buyerOnboardingCompleted),
         };
       }
 
-      return { authorized: false };
+      // If database lookup had an issue but Clerk is authenticated, do not lock out
+      const fallbackEmail = primaryEmail;
+      return {
+        authorized: true,
+        userId: clerkAuth.userId,
+        email: fallbackEmail,
+        role: fallbackEmail && isSuperAdminEmail(fallbackEmail) ? "ADMIN" : fallbackEmail && isWorkerEmail(fallbackEmail) ? "WORKER" : "BUYER",
+        mobileNumberSubmitted: false,
+        buyerOnboardingCompleted: false,
+      };
     }
 
     const cookieStore = await cookies();
@@ -105,15 +229,31 @@ export async function verifyAuthenticatedUser(): Promise<AuthenticatedUserResult
       if (session) {
         const user = await db.user.findUnique({
           where: { id: session.id },
-          select: { id: true, email: true, role: true, seller: { select: { id: true } } },
+          select: {
+            id: true,
+            email: true,
+            role: true,
+            mobileNumber: true,
+            mobileNumberCountryCode: true,
+            mobileNumberSubmitted: true,
+            buyerOnboardingCompleted: true,
+            seller: { select: { id: true } },
+          },
         });
         if (user) {
+          const isWorker = isWorkerEmail(user.email);
+          const isSuperAdmin = isSuperAdminEmail(user.email);
+          const effectiveRole = isSuperAdmin ? "ADMIN" : isWorker ? "WORKER" : user.role;
           return {
             authorized: true,
             userId: user.id,
             email: user.email,
-            role: user.role,
+            role: effectiveRole,
             sellerId: user.seller?.id,
+            mobileNumber: user.mobileNumber,
+            mobileNumberCountryCode: user.mobileNumberCountryCode,
+            mobileNumberSubmitted: isWorker || Boolean(user.mobileNumberSubmitted),
+            buyerOnboardingCompleted: isWorker || Boolean(user.buyerOnboardingCompleted),
           };
         }
       }
@@ -127,13 +267,86 @@ export async function verifyAuthenticatedUser(): Promise<AuthenticatedUserResult
 }
 
 /**
+ * Strict server-side verification for buyer marketplace access.
+ * Checks:
+ * 1. Authenticated via Google (Clerk) or valid EarthCentric session
+ * 2. Mobile number submitted and recorded
+ * 3. Gmail OTP verified and onboarding marked complete
+ * 
+ * Sellers and Admins are granted immediate access.
+ */
+export async function verifyBuyerAuth(): Promise<{
+  authorized: boolean;
+  userId?: string;
+  email?: string;
+  role?: string;
+  step?: "GOOGLE_LOGIN" | "MOBILE_NUMBER" | "OTP_VERIFICATION" | "COMPLETED";
+  isVerified?: boolean;
+  error?: string;
+}> {
+  try {
+    const user = await verifyAuthenticatedUser();
+    if (!user.authorized || !user.userId) {
+      return {
+        authorized: false,
+        step: "GOOGLE_LOGIN",
+        isVerified: false,
+        error: "Sign in with your Google account to access the marketplace.",
+      };
+    }
+
+    // Admins, Sellers and Workers are exempt from the mandatory buyer verification flow
+    if (user.role === "ADMIN" || user.role === "SELLER" || user.role === "WORKER" || isWorkerEmail(user.email)) {
+      return {
+        authorized: true,
+        userId: user.userId,
+        email: user.email,
+        role: user.role || "WORKER",
+        step: "COMPLETED",
+        isVerified: true,
+      };
+    }
+
+    // For Buyers, check if onboarding is complete
+    if (!user.buyerOnboardingCompleted) {
+      return {
+        authorized: true,
+        userId: user.userId,
+        email: user.email,
+        role: "BUYER",
+        step: !user.mobileNumberSubmitted ? "MOBILE_NUMBER" : "OTP_VERIFICATION",
+        isVerified: false,
+        error: "Please complete your buyer verification and delivery details to access the marketplace.",
+      };
+    }
+
+    return {
+      authorized: true,
+      userId: user.userId,
+      email: user.email,
+      role: user.role || "BUYER",
+      step: "COMPLETED",
+      isVerified: true,
+    };
+  } catch (error) {
+    console.error("verifyBuyerAuth error:", error);
+    return {
+      authorized: false,
+      step: "GOOGLE_LOGIN",
+      isVerified: false,
+      error: "Error verifying buyer authorization status.",
+    };
+  }
+}
+
+/**
  * Verifies that the current request is made by an authorized Super Admin.
  * Checks custom session cookie (earthcentric_session) and Clerk authentication,
  * and validates the user record in PostgreSQL.
  */
 export async function verifyAdminAuth(): Promise<AdminAuthResult> {
   try {
-    if (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock")) {
+    if (process.env.NODE_ENV !== "production" && (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock"))) {
       const user = await getMockAuthenticatedUser();
       if (user && (user.role === "ADMIN" || isSuperAdminEmail(user.email))) {
         return { authorized: true, email: user.email, userId: user.id };
@@ -171,21 +384,14 @@ export async function verifyAdminAuth(): Promise<AdminAuthResult> {
       }
     }
 
-    // 2. Fallback: Check Clerk authentication
+    // 2. Fallback: Check Clerk authentication via verifyAuthenticatedUser
     try {
-      const clerkAuth = await auth();
-      if (clerkAuth?.userId) {
-        const user = await db.user.findUnique({
-          where: { id: clerkAuth.userId },
-          select: { id: true, email: true, role: true },
-        });
+      const authUser = await verifyAuthenticatedUser();
+      if (authUser.authorized && authUser.email) {
+        const isAdmin = authUser.role === "ADMIN" || isSuperAdminEmail(authUser.email);
 
-        if (user) {
-          const isAdmin = user.role === "ADMIN" || isSuperAdminEmail(user.email);
-
-          if (isAdmin) {
-            return { authorized: true, email: user.email, userId: user.id };
-          }
+        if (isAdmin) {
+          return { authorized: true, email: authUser.email, userId: authUser.userId };
         }
       }
     } catch (clerkError) {
@@ -216,7 +422,7 @@ export async function checkSellerActivation(sellerIdOrUserId: string): Promise<{
   error?: string;
 }> {
   try {
-    const isMock = !process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock");
+    const isMock = process.env.NODE_ENV !== "production" && (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock"));
     if (isMock) {
       return { active: true, sellerApproved: true, feeRequired: false, feePaid: true, status: "ACTIVE" };
     }
@@ -304,7 +510,7 @@ export async function verifySellerAuth(
 }> {
   try {
     const shouldRequireActive = options?.requireActive !== false;
-    if (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock")) {
+    if (process.env.NODE_ENV !== "production" && (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock"))) {
       const user = await getMockAuthenticatedUser();
       if (!user || (user.role !== "SELLER" && user.role !== "ADMIN")) {
         return { authorized: false, error: "Seller or Admin role required." };
@@ -358,22 +564,12 @@ export async function verifySellerAuth(
     }
 
     if (!foundUser) {
-      const clerkAuth = await auth();
-      if (clerkAuth?.userId) {
-        const clerkUser = await currentUser();
-        const primaryAddress = clerkUser?.emailAddresses?.find(
-          (e) => e.id === clerkUser.primaryEmailAddressId
-        );
-        const primaryEmail =
-          primaryAddress?.verification?.status === "verified"
-            ? primaryAddress.emailAddress.trim().toLowerCase()
-            : undefined;
-        if (primaryEmail) {
-          foundUser = await db.user.findUnique({
-            where: { email: primaryEmail },
-            include: { seller: true },
-          });
-        }
+      const authUser = await verifyAuthenticatedUser();
+      if (authUser.authorized && authUser.userId) {
+        foundUser = await db.user.findUnique({
+          where: { id: authUser.userId },
+          include: { seller: true },
+        });
       }
     }
 
@@ -422,5 +618,48 @@ export async function verifySellerAuth(
   } catch (e: any) {
     console.error("verifySellerAuth error:", e);
     return { authorized: false, error: e?.message || "Internal authorization error." };
+  }
+}
+
+/**
+ * Verifies that the current request is made by an authorized Worker (or Super Admin).
+ * Checks the custom session cookie and Clerk authentication.
+ * Workers can view buyer/seller data and record feedback, but cannot perform admin actions.
+ */
+export async function verifyWorkerAuth(): Promise<{ authorized: boolean; userId?: string; email?: string; error?: string }> {
+  try {
+    // 1. Check custom session cookie first
+    const cookieStore = await cookies();
+    const sessionCookie = cookieStore.get("earthcentric_session")?.value;
+
+    if (sessionCookie) {
+      const session = await verifyEarthcentricSession(sessionCookie);
+      if (session?.id) {
+        const user = await db.user.findUnique({
+          where: { id: session.id },
+          select: { id: true, email: true, role: true },
+        });
+        if (user && (user.role === "WORKER" || user.role === "ADMIN" || isWorkerEmail(user.email) || isSuperAdminEmail(user.email))) {
+          return { authorized: true, userId: user.id, email: user.email };
+        }
+      }
+    }
+
+    // 2. Fallback: Clerk authentication
+    const clerkAuth = await auth();
+    if (clerkAuth?.userId) {
+      const user = await db.user.findUnique({
+        where: { id: clerkAuth.userId },
+        select: { id: true, email: true, role: true },
+      });
+      if (user && (user.role === "WORKER" || user.role === "ADMIN" || isWorkerEmail(user.email) || isSuperAdminEmail(user.email))) {
+        return { authorized: true, userId: user.id, email: user.email };
+      }
+    }
+
+    return { authorized: false, error: "Unauthorized: Worker credentials required." };
+  } catch (error) {
+    console.error("verifyWorkerAuth error:", error);
+    return { authorized: false, error: "Internal authorization error." };
   }
 }

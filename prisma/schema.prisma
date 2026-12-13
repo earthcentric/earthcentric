@@ -11,6 +11,7 @@ enum Role {
   BUYER
   SELLER
   ADMIN
+  WORKER
 }
 
 enum VerificationStatus {
@@ -59,28 +60,41 @@ enum PaymentStatus {
 }
 
 model User {
-  id            String    @id @default(cuid())
-  name          String?
-  email         String    @unique
-  password      String? // Hashed password for credentials login
-  emailVerified DateTime?
-  image         String?
-  phone         String? // Buyer phone number collected during registration
-  role          Role      @default(BUYER)
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
+  id                       String    @id @default(cuid())
+  name                     String?
+  email                    String    @unique
+  password                 String? // Hashed password for credentials login
+  emailVerified            DateTime?
+  image                    String?
+  phone                    String? // Buyer phone number collected during registration
+  mobileNumber             String? // Mandatory buyer mobile number
+  mobileNumberCountryCode  String?   @default("+91")
+  mobileNumberSubmitted    Boolean   @default(false)
+  buyerOnboardingCompleted Boolean   @default(false)
+  buyerVerifiedAt          DateTime?
+  role                     Role      @default(BUYER)
+  // GST verification for B2B commercial bulk purchasing
+  gstin                    String?
+  gstStatus                String    @default("NOT_SUBMITTED") // NOT_SUBMITTED, PENDING, APPROVED, REJECTED
+  gstBusinessName          String?
+  gstSubmittedAt           DateTime?
+  gstVerifiedAt            DateTime?
+  gstRejectionReason       String?
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
 
-  seller           Seller?
-  addresses        Address[]
-  cart             Cart?
-  orders           Order[]
-  reviews          Review[]
-  notifications    Notification[]
-  wishlist         Wishlist?
-  enquiries        Enquiry[]
-  complaints       Complaint[]
-  sentMessages     Message[]      @relation("SentMessages")
-  receivedMessages Message[]      @relation("ReceivedMessages")
+  seller             Seller?
+  addresses          Address[]
+  cart               Cart?
+  orders             Order[]
+  reviews            Review[]
+  notifications      Notification[]
+  wishlist           Wishlist?
+  enquiries          Enquiry[]
+  complaints         Complaint[]
+  sentMessages       Message[]           @relation("SentMessages")
+  receivedMessages   Message[]           @relation("ReceivedMessages")
+  abandonedCheckouts AbandonedCheckout[]
 }
 
 // Temporary OTP storage for buyer email verification during registration
@@ -92,6 +106,7 @@ model OtpVerification {
   verified     Boolean   @default(false)
   attempts     Int       @default(0)
   blockedUntil DateTime?
+  lastSentAt   DateTime?
   createdAt    DateTime  @default(now())
 }
 
@@ -725,4 +740,53 @@ model DiscountApprovalRequest {
   @@index([sellerId])
   @@index([productId])
   @@index([status])
+}
+
+// Worker Portal: tracks call outcomes for buyers and sellers
+model CustomerFeedback {
+  id               String    @id @default(cuid())
+  customerId       String
+  customerType     String // "BUYER" | "SELLER"
+  callStatus       String    @default("PENDING") // PENDING | CALLED | NOT_ANSWERED | UNREACHABLE | CALLBACK_REQUESTED | FEEDBACK_RECEIVED
+  feedbackNotes    String?
+  workerNotes      String?
+  nextFollowUpDate DateTime?
+  lastContactedAt  DateTime?
+  workerId         String
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([customerId])
+  @@index([workerId])
+  @@index([customerType, callStatus])
+}
+
+// Worker Portal: tracks checkout sessions that were initiated but not completed
+model AbandonedCheckout {
+  id                String    @id @default(cuid())
+  userId            String
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cartSnapshot      Json // Array of { productId, name, quantity, price, imageUrl, sellerId }
+  totalAmount       Float
+  checkoutStartedAt DateTime  @default(now())
+  paymentStatus     String    @default("PENDING") // PENDING | COMPLETED | FAILED
+  checkoutRequestId String?   @unique
+  attemptCount      Int       @default(1)
+  lastAttemptAt     DateTime  @default(now())
+  isAbandoned       Boolean   @default(false)
+  resolvedAt        DateTime?
+
+  // Worker feedback fields
+  feedbackCallStatus  String?
+  feedbackNotes       String?
+  abandonmentReason   String? // PAYMENT_ISSUE | PRODUCT_PRICE | DELIVERY_CHARGES | TECHNICAL | CHANGED_MIND | OTHER
+  workerId            String?
+  lastWorkerContactAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([isAbandoned, paymentStatus])
+  @@index([checkoutStartedAt])
 }

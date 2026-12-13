@@ -6,7 +6,7 @@ import { syncUserInDb, loginUser, signupUser, logoutUser, setSellerSessionCookie
 import { toast } from "sonner";
 import { useUser, useAuth as useClerkAuth } from "@clerk/nextjs";
 
-export type Role = "BUYER" | "SELLER" | "ADMIN";
+export type Role = "BUYER" | "SELLER" | "ADMIN" | "WORKER";
 
 export interface User {
   id: string;
@@ -17,6 +17,14 @@ export interface User {
   sellerId?: string;
   badges?: string[];
   phone?: string | null;
+  mobileNumber?: string | null;
+  mobileNumberCountryCode?: string | null;
+  mobileNumberSubmitted?: boolean;
+  buyerOnboardingCompleted?: boolean;
+  buyerVerifiedAt?: Date | string | null;
+  gstStatus?: string;
+  gstin?: string | null;
+  gstBusinessName?: string | null;
   isNewUser?: boolean;
 }
 
@@ -55,6 +63,12 @@ const DEMO_USERS: Record<Role, User> = {
     name: "EarthCentric Admin",
     email: "admin@earthcentric.com",
     role: "ADMIN",
+  },
+  WORKER: {
+    id: "worker-1",
+    name: "Customer Feedback Executive",
+    email: "bluegamer355@gmail.com",
+    role: "WORKER",
   },
 };
 
@@ -134,7 +148,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
           currentPath.startsWith("/sign-in") ||
           currentPath.startsWith("/sign-up");
 
-        if (finalUser.role === "ADMIN" && isAuthLanding) {
+        if (finalUser.role === "WORKER" && isAuthLanding) {
+          router.replace("/worker/dashboard");
+        } else if (finalUser.role === "ADMIN" && isAuthLanding) {
           router.replace("/admin/dashboard");
         } else if (finalUser.role === "SELLER" && isAuthLanding) {
           router.replace(
@@ -142,15 +158,14 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
               ? "/seller/dashboard"
               : "/seller/verification"
           );
-        } else if (
-          finalUser.role === "BUYER" &&
-          finalUser.isNewUser &&
-          isAuthLanding
-        ) {
-          const isProfileDone =
-            localStorage.getItem(`earthcentric_profile_done_${finalUser.id}`) === "true";
-          if (!isProfileDone) {
-            router.replace("/account?tab=profile&onboarding=true");
+        } else if (isAuthLanding && currentPath !== "/") {
+          // Only auto-redirect out of auth page if worker or buyer has completed onboarding
+          if (finalUser.role === "WORKER") {
+            router.replace("/worker/dashboard");
+          } else if (finalUser.role === "ADMIN" || finalUser.role === "SELLER" || finalUser.buyerOnboardingCompleted) {
+            const searchParams = new URLSearchParams(window.location.search);
+            const redirectTarget = searchParams.get("redirect_url") || "/marketplace";
+            router.replace(redirectTarget);
           }
         }
       } catch (err) {
@@ -192,7 +207,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     toast.success("Successfully logged in!");
 
     // Redirect based on role
-    if (finalUser.role === "ADMIN") {
+    if (finalUser.role === "WORKER") {
+      router.push("/worker/dashboard");
+    } else if (finalUser.role === "ADMIN") {
       router.push("/admin/dashboard");
     } else if (finalUser.role === "SELLER") {
       if (finalUser.sellerStatus === "APPROVED") {

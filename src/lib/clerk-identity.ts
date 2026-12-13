@@ -10,20 +10,22 @@ export async function getVerifiedClerkIdentity(): Promise<{
   if (!userId) return null;
 
   const clerkUser = await currentUser();
-  if (!clerkUser || clerkUser.id !== userId || !clerkUser.primaryEmailAddressId) {
+  if (!clerkUser || clerkUser.id !== userId) {
     return null;
   }
 
-  const primaryEmail = clerkUser.emailAddresses.find(
-    (emailAddress) => emailAddress.id === clerkUser.primaryEmailAddressId
-  );
-  if (!primaryEmail || primaryEmail.verification?.status !== "verified") {
+  const primaryEmailObj =
+    clerkUser.emailAddresses?.find((e) => e.id === clerkUser.primaryEmailAddressId) ||
+    clerkUser.emailAddresses?.[0];
+
+  const email = primaryEmailObj?.emailAddress?.trim().toLowerCase();
+  if (!email) {
     return null;
   }
 
   return {
     id: clerkUser.id,
-    email: primaryEmail.emailAddress.trim().toLowerCase(),
+    email,
     name: [clerkUser.firstName, clerkUser.lastName].filter(Boolean).join(" ") ||
       clerkUser.username ||
       "Conscious Buyer",

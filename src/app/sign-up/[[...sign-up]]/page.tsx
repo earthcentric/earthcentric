@@ -1,9 +1,7 @@
-import { SignUp } from "@clerk/nextjs";
+"use client";
+
+import BuyerLoginPage from "@/app/auth/buyer-login/page";
 
 export default function SignUpPage() {
-  return (
-    <div className="flex min-h-screen items-center justify-center">
-      <SignUp fallbackRedirectUrl="/account?tab=profile&onboarding=true" />
-    </div>
-  );
+  return <BuyerLoginPage />;
 }
