@@ -21,10 +21,15 @@ export default function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  const publishableKey = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY || "";
+  const isProdClerkKey = publishableKey.startsWith("pk_live_");
+  const clerkProxyUrl =
+    process.env.NEXT_PUBLIC_CLERK_PROXY_URL || (isProdClerkKey ? "/__clerk" : undefined);
+
   return (
     <html lang="en" className="h-full antialiased overflow-x-hidden" suppressHydrationWarning>
       <body className="min-h-full flex flex-col bg-background text-foreground max-w-full overflow-x-hidden" suppressHydrationWarning>
-        <ClerkProvider>
+        <ClerkProvider proxyUrl={clerkProxyUrl}>
           <AuthProvider>
           <CartProvider>
           <WishlistProvider>

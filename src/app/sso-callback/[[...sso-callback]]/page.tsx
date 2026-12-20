@@ -11,11 +11,11 @@ function SSOCallbackContent() {
   const postAuthUrl = `/auth/buyer-login?redirect_url=${encodeURIComponent(redirectTarget)}`;
 
   useEffect(() => {
-    // Safety watchdog: If Clerk SSO callback takes longer than 4 seconds,
+    // Safety watchdog: If Clerk SSO callback stalls beyond 12 seconds,
     // redirect cleanly to the buyer onboarding / login page
     const timer = setTimeout(() => {
       router.replace(postAuthUrl);
-    }, 4000);
+    }, 12000);
 
     return () => clearTimeout(timer);
   }, [router, postAuthUrl]);

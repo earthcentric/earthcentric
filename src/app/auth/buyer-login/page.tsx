@@ -4,7 +4,8 @@ import React, { useState, useEffect, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Image from "next/image";
 import Link from "next/link";
-import { useAuth as useClerkAuth, useSignIn, useSignUp, useUser, useClerk } from "@clerk/nextjs";
+import { useAuth as useClerkAuth, useUser, useClerk } from "@clerk/nextjs";
+import { useSignIn, useSignUp } from "@clerk/nextjs/legacy";
 import { useAuth } from "@/context/AuthContext";
 import {
   getBuyerAuthState,
@@ -58,8 +59,8 @@ function BuyerLoginContent() {
   const { isSignedIn, isLoaded: clerkLoaded } = useClerkAuth();
   const { user: clerkUser, isLoaded: userLoaded } = useUser();
   const clerk = useClerk();
-  const { signIn } = useSignIn();
-  const { signUp } = useSignUp();
+  const { signIn, isLoaded: signInLoaded } = useSignIn();
+  const { signUp, isLoaded: signUpLoaded, setActive: setActiveSignUp } = useSignUp();
   const { user: appUser, logout, updateUser } = useAuth();
 
   // Wizard state: 1: GOOGLE_LOGIN, 2: MOBILE_NUMBER, 3: OTP_VERIFICATION, 4: PROFILE_COMPLETION, 5: SUCCESS
@@ -68,6 +69,8 @@ function BuyerLoginContent() {
   >("GOOGLE_LOGIN");
   const [loadingState, setLoadingState] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
+  const [needsLegalConsent, setNeedsLegalConsent] = useState(false);
+  const [legalConsentChecked, setLegalConsentChecked] = useState(false);
 
   // Form states
   const [buyerEmail, setBuyerEmail] = useState("");
@@ -98,17 +101,71 @@ function BuyerLoginContent() {
     return () => clearInterval(interval);
   }, [cooldown]);
 
+  // Safety fallback if Clerk client JS fails to initialize (e.g. blocked script / network error)
+  useEffect(() => {
+    if (clerkLoaded && userLoaded) return;
+    let cancelled = false;
+    const timeout = setTimeout(async () => {
+      try {
+        const state = await getBuyerAuthState();
+        if (cancelled) return;
+        if (state.authenticated) {
+          if (state.email) setBuyerEmail(state.email);
+          if (state.name) {
+            setBuyerName(state.name);
+            setDeliveryName((prev) => prev || state.name || "");
+          }
+          if (state.mobileNumber) setMobileNumber(state.mobileNumber);
+          if (state.countryCode) setCountryCode(state.countryCode);
+
+          if (state.role === "WORKER") {
+            router.replace("/worker/dashboard");
+            return;
+          }
+          if (state.role === "ADMIN") {
+            router.replace("/admin/dashboard");
+            return;
+          }
+          if (state.role === "SELLER") {
+            router.replace("/seller/dashboard");
+            return;
+          }
+          if (state.step === "COMPLETED") {
+            router.replace(redirectTarget);
+            return;
+          }
+          setStep(
+            state.step === "PROFILE_COMPLETION" || state.step === "OTP_VERIFICATION"
+              ? state.step
+              : "MOBILE_NUMBER"
+          );
+          setLoadingState(false);
+          return;
+        }
+      } catch {}
+      if (cancelled) return;
+      setErrorMessage(
+        "Authentication service is taking longer than expected to load. Please refresh the page or check your network connection."
+      );
+      setLoadingState(false);
+    }, 8000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timeout);
+    };
+  }, [clerkLoaded, userLoaded, redirectTarget, router]);
+
   // Sync state from server whenever auth status changes
   useEffect(() => {
     let active = true;
 
     async function checkState() {
-      try {
-        // Wait until Clerk finishes client-side initialization
-        if (!clerkLoaded || !userLoaded) {
-          return;
-        }
+      // Wait until Clerk finishes client-side initialization before updating wizard UI
+      if (!clerkLoaded || !userLoaded) {
+        return;
+      }
 
+      try {
         const clerkEmail =
           clerkUser?.primaryEmailAddress?.emailAddress?.trim().toLowerCase() ||
           clerkUser?.emailAddresses?.[0]?.emailAddress?.trim().toLowerCase();
@@ -125,6 +182,21 @@ function BuyerLoginContent() {
             setBuyerName(clerkName);
             setDeliveryName((prev) => prev || clerkName);
           }
+        }
+
+        // Handle Clerk OAuth transfer where legal acceptance is required to finalize new sign-up
+        if (
+          !isSignedIn &&
+          signUpLoaded &&
+          signUp?.status === "missing_requirements" &&
+          signUp?.missingFields?.includes("legal_accepted")
+        ) {
+          setNeedsLegalConsent(true);
+          setStep("GOOGLE_LOGIN");
+          if (active) setLoadingState(false);
+          return;
+        } else {
+          setNeedsLegalConsent(false);
         }
 
         // Pass clerkEmail so server can immediately sync user identity and issue earthcentric_session
@@ -207,7 +279,7 @@ function BuyerLoginContent() {
     return () => {
       active = false;
     };
-  }, [isSignedIn, clerkLoaded, userLoaded, clerkUser, redirectTarget, router]);
+  }, [isSignedIn, clerkLoaded, userLoaded, signUpLoaded, signUp, clerkUser, redirectTarget, router]);
 
   // Helper to resolve an active signIn resource
   const getActiveSignIn = (): any => {
@@ -257,7 +329,7 @@ function BuyerLoginContent() {
         }
       }
 
-      const ssoCallbackUrl = "/sso-callback";
+      const ssoCallbackUrl = `/sso-callback?redirect_url=${encodeURIComponent(redirectTarget)}`;
       const redirectCompleteUrl = `/auth/buyer-login?redirect_url=${encodeURIComponent(redirectTarget)}`;
 
       // 1. Primary: Try signIn.authenticateWithRedirect
@@ -288,31 +360,58 @@ function BuyerLoginContent() {
           return;
         } catch (signUpErr: any) {
           console.warn("[EarthCentric] signUp.authenticateWithRedirect notice:", signUpErr);
-          // Fall through to redirectToSignIn
+          setErrorMessage(
+            signUpErr?.errors?.[0]?.longMessage ||
+            signUpErr?.errors?.[0]?.message ||
+            signUpErr?.message ||
+            "Could not initiate Google authentication. Please try again."
+          );
+          return;
         }
       }
 
-      // 3. Fallback: Clerk redirectToSignIn
-      if (activeClerk && typeof activeClerk.redirectToSignIn === "function") {
-        console.log("[EarthCentric] Redirecting via activeClerk.redirectToSignIn...");
-        await activeClerk.redirectToSignIn({
-          signInFallbackRedirectUrl: redirectCompleteUrl,
-          signInForceRedirectUrl: redirectCompleteUrl,
-          signUpFallbackRedirectUrl: redirectCompleteUrl,
-          signUpForceRedirectUrl: redirectCompleteUrl,
-        } as any);
-        return;
-      }
-
-      // 4. Last-resort fallback: Direct navigation to Clerk sign-in URL
-      const origin = typeof window !== "undefined" ? window.location.origin : "";
-      window.location.href = `${origin}/sign-in?redirect_url=${encodeURIComponent(redirectTarget)}`;
+      // 3. Do NOT redirect back to /sign-in (which renders this exact same page and loops).
+      setErrorMessage(
+        "Google Sign-In could not initialize. Please wait a moment and try again, or refresh the page."
+      );
 
     } catch (err: any) {
       console.error("[EarthCentric] Google OAuth error:", err);
       setErrorMessage(
         err?.message ||
         "Could not initiate Google authentication. Please try again or check your browser connection."
+      );
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleCompleteLegalConsent = async () => {
+    if (!legalConsentChecked) {
+      setErrorMessage("Please accept the Terms of Service and Privacy Policy to continue.");
+      return;
+    }
+    if (!signUp || typeof signUp.update !== "function") {
+      setErrorMessage("Session state expired. Please click Continue with Google again.");
+      setNeedsLegalConsent(false);
+      return;
+    }
+    try {
+      setActionLoading(true);
+      setErrorMessage(null);
+      const updated = await signUp.update({ legalAccepted: true });
+      if (updated.status === "complete" && updated.createdSessionId && setActiveSignUp) {
+        await setActiveSignUp({ session: updated.createdSessionId });
+        setNeedsLegalConsent(false);
+      } else {
+        setErrorMessage("Additional verification is required. Please try signing in with Google again.");
+      }
+    } catch (err: any) {
+      setErrorMessage(
+        err?.errors?.[0]?.longMessage ||
+        err?.errors?.[0]?.message ||
+        err?.message ||
+        "Could not complete sign-up. Please try again."
       );
     } finally {
       setActionLoading(false);
@@ -642,34 +741,67 @@ function BuyerLoginContent() {
                 </p>
               </div>
 
-              {/* Continue with Google (OAuth Primary) */}
-              <button
-                type="button"
-                onClick={handleGoogleOAuth}
-                disabled={actionLoading}
-                className="w-full flex items-center justify-center space-x-3 py-3.5 px-4 bg-white border border-slate-300 hover:border-slate-400 hover:bg-slate-50 text-slate-800 font-bold text-sm rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50 hover:shadow"
-              >
-                <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24">
-                  <path
-                    fill="#4285F4"
-                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                  />
-                </svg>
-                <span>{actionLoading ? "Connecting with Google..." : "Continue with Google"}</span>
-                <ArrowRight className="h-4 w-4 text-slate-400" />
-              </button>
+              {needsLegalConsent ? (
+                <div className="space-y-4">
+                  <label className="flex items-start space-x-2.5 text-xs text-slate-700 cursor-pointer p-3 rounded-xl border border-slate-200 bg-slate-50/70">
+                    <input
+                      type="checkbox"
+                      checked={legalConsentChecked}
+                      onChange={(e) => setLegalConsentChecked(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-[#0F6E56] rounded"
+                    />
+                    <span>
+                      I agree to the{" "}
+                      <Link href="/terms" className="text-[#0F6E56] font-bold underline">
+                        Terms of Service
+                      </Link>{" "}
+                      and{" "}
+                      <Link href="/privacy" className="text-[#0F6E56] font-bold underline">
+                        Privacy Policy
+                      </Link>{" "}
+                      to finish creating my EarthCentric account.
+                    </span>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={handleCompleteLegalConsent}
+                    disabled={actionLoading || !legalConsentChecked}
+                    className="w-full flex items-center justify-center space-x-2 py-3.5 px-4 bg-[#0F6E56] hover:bg-[#0c5a46] text-white font-bold text-sm rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    <span>{actionLoading ? "Completing Sign Up..." : "Accept & Complete Sign In"}</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleGoogleOAuth}
+                  disabled={actionLoading || !signInLoaded}
+                  className="w-full flex items-center justify-center space-x-3 py-3.5 px-4 bg-white border border-slate-300 hover:border-slate-400 hover:bg-slate-50 text-slate-800 font-bold text-sm rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50 hover:shadow"
+                >
+                  <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24">
+                    <path
+                      fill="#4285F4"
+                      d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                    />
+                    <path
+                      fill="#34A853"
+                      d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                    />
+                    <path
+                      fill="#FBBC05"
+                      d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
+                    />
+                    <path
+                      fill="#EA4335"
+                      d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
+                    />
+                  </svg>
+                  <span>{actionLoading ? "Connecting with Google..." : "Continue with Google"}</span>
+                  <ArrowRight className="h-4 w-4 text-slate-400" />
+                </button>
+              )}
 
               <div className="pt-2 text-center">
                 <Link

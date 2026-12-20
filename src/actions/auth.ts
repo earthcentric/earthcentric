@@ -270,6 +270,8 @@ export async function syncUserInDb(userData: {
               ? "SELLER"
               : existingUser?.role || "BUYER";
 
+    const isExemptRole = targetRole === "ADMIN" || targetRole === "SELLER" || targetRole === "WORKER";
+
     // Upsert the User record in database
     const user = await db.user.upsert({
       where: { email: normalizedEmail },
@@ -277,7 +279,7 @@ export async function syncUserInDb(userData: {
         name: identity.name,
         ...(identity.image ? { image: identity.image } : {}),
         role: targetRole,
-        emailVerified: existingUser?.emailVerified ?? new Date(),
+        ...(isExemptRole && !existingUser?.emailVerified ? { emailVerified: new Date() } : {}),
       },
       create: {
         id: identity.id,
@@ -285,7 +287,7 @@ export async function syncUserInDb(userData: {
         image: identity.image,
         email: normalizedEmail,
         role: targetRole,
-        emailVerified: new Date(),
+        emailVerified: isExemptRole ? new Date() : null,
       },
       include: {
         seller: true,

@@ -112,6 +112,8 @@ export async function verifyAuthenticatedUser(): Promise<AuthenticatedUserResult
         const targetRole = isSuperAdmin ? "ADMIN" : isWorker ? "WORKER" : isConfiguredSeller ? "SELLER" : "BUYER";
         const displayName = fullName || (isWorker ? "BLUE Gamer (Worker)" : "EarthCentric Buyer");
 
+        const isExemptRole = targetRole === "ADMIN" || targetRole === "SELLER" || targetRole === "WORKER";
+
         try {
           user = await db.user.create({
             data: {
@@ -119,9 +121,9 @@ export async function verifyAuthenticatedUser(): Promise<AuthenticatedUserResult
               email: primaryEmail,
               name: displayName,
               role: targetRole,
-              emailVerified: new Date(),
-              buyerOnboardingCompleted: targetRole === "ADMIN" || targetRole === "SELLER" || targetRole === "WORKER",
-              mobileNumberSubmitted: targetRole === "ADMIN" || targetRole === "SELLER" || targetRole === "WORKER",
+              emailVerified: isExemptRole ? new Date() : null,
+              buyerOnboardingCompleted: isExemptRole,
+              mobileNumberSubmitted: isExemptRole,
             },
             select: {
               id: true,
@@ -166,6 +168,7 @@ export async function verifyAuthenticatedUser(): Promise<AuthenticatedUserResult
         const needsNameUpdate = Boolean(fullName && (!user.name || user.name === "EarthCentric Buyer"));
 
         if (needsRoleUpdate || needsExemptionUpdate || needsNameUpdate) {
+          const isExemptRole = targetRole === "ADMIN" || targetRole === "WORKER" || targetRole === "SELLER";
           try {
             user = await db.user.update({
               where: { id: user.id },
@@ -173,7 +176,7 @@ export async function verifyAuthenticatedUser(): Promise<AuthenticatedUserResult
                 ...(needsRoleUpdate ? { role: targetRole } : {}),
                 ...(needsExemptionUpdate ? { buyerOnboardingCompleted: true, mobileNumberSubmitted: true } : {}),
                 ...(needsNameUpdate ? { name: fullName } : {}),
-                emailVerified: new Date(),
+                ...(isExemptRole ? { emailVerified: new Date() } : {}),
               },
               select: {
                 id: true,

@@ -13,7 +13,7 @@ function SignInSSOCallbackContent() {
   useEffect(() => {
     const timer = setTimeout(() => {
       router.replace(postAuthUrl);
-    }, 4000);
+    }, 12000);
 
     return () => clearTimeout(timer);
   }, [router, postAuthUrl]);

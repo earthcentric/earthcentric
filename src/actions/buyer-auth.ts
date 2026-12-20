@@ -119,7 +119,7 @@ export async function getBuyerAuthState(clientEmail?: string): Promise<{
             role: targetRole,
             mobileNumberSubmitted: isExempt,
             buyerOnboardingCompleted: isExempt,
-            emailVerified: new Date(),
+            emailVerified: isExempt ? new Date() : null,
           },
           select: {
             id: true,

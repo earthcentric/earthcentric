@@ -112,7 +112,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         return;
       }
 
-      const email = clerkUser.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
+      const email =
+        clerkUser.primaryEmailAddress?.emailAddress?.trim().toLowerCase() ||
+        clerkUser.emailAddresses?.[0]?.emailAddress?.trim().toLowerCase();
       if (!email) {
         setUser(null);
         setIsLoading(false);
