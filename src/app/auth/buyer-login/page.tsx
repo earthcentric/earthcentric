@@ -1,14 +1,16 @@
 "use client";
 
 import React, { useState, useEffect, Suspense } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams, usePathname } from "next/navigation";
 import Image from "next/image";
 import Link from "next/link";
 import { useAuth as useClerkAuth, useUser, useClerk } from "@clerk/nextjs";
 import { useSignIn, useSignUp } from "@clerk/nextjs/legacy";
 import { useAuth } from "@/context/AuthContext";
+import { loginUser } from "@/actions/auth";
 import {
   getBuyerAuthState,
+  registerBuyerWithPasswordAction,
   submitBuyerMobileNumber,
   verifyBuyerOtpAction,
   resendBuyerOtpAction,
@@ -29,6 +31,8 @@ import {
   User,
   Home,
   Building,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -46,6 +50,7 @@ const COUNTRY_CODES = [
 
 function BuyerLoginContent() {
   const router = useRouter();
+  const pathname = usePathname();
   const searchParams = useSearchParams();
   const rawRedirect = searchParams.get("redirect_url");
   const redirectTarget =
@@ -61,7 +66,7 @@ function BuyerLoginContent() {
   const clerk = useClerk();
   const { signIn, isLoaded: signInLoaded } = useSignIn();
   const { signUp, isLoaded: signUpLoaded, setActive: setActiveSignUp } = useSignUp();
-  const { user: appUser, logout, updateUser } = useAuth();
+  const { user: appUser, logout, updateUser, setAuthenticatedUser } = useAuth();
 
   // Wizard state: 1: GOOGLE_LOGIN, 2: MOBILE_NUMBER, 3: OTP_VERIFICATION, 4: PROFILE_COMPLETION, 5: SUCCESS
   const [step, setStep] = useState<
@@ -71,6 +76,16 @@ function BuyerLoginContent() {
   const [actionLoading, setActionLoading] = useState(false);
   const [needsLegalConsent, setNeedsLegalConsent] = useState(false);
   const [legalConsentChecked, setLegalConsentChecked] = useState(false);
+
+  // Manual Email/Password Auth State
+  const [authMode, setAuthMode] = useState<"login" | "signup">(
+    pathname?.startsWith("/sign-up") ? "signup" : "login"
+  );
+  const [manualName, setManualName] = useState("");
+  const [manualEmail, setManualEmail] = useState("");
+  const [manualPassword, setManualPassword] = useState("");
+  const [manualConfirmPassword, setManualConfirmPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
 
   // Form states
   const [buyerEmail, setBuyerEmail] = useState("");
@@ -101,7 +116,7 @@ function BuyerLoginContent() {
     return () => clearInterval(interval);
   }, [cooldown]);
 
-  // Safety fallback if Clerk client JS fails to initialize (e.g. blocked script / network error)
+  // Safety fallback if Clerk client JS takes too long or fails to initialize (ensures manual login remains accessible)
   useEffect(() => {
     if (clerkLoaded && userLoaded) return;
     let cancelled = false;
@@ -144,11 +159,8 @@ function BuyerLoginContent() {
         }
       } catch {}
       if (cancelled) return;
-      setErrorMessage(
-        "Authentication service is taking longer than expected to load. Please refresh the page or check your network connection."
-      );
       setLoadingState(false);
-    }, 8000);
+    }, 2500);
     return () => {
       cancelled = true;
       clearTimeout(timeout);
@@ -418,6 +430,139 @@ function BuyerLoginContent() {
     }
   };
 
+  // Manual Email + Password Sign In or Sign Up
+  const handleManualAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+
+    const normalizedEmail = manualEmail.trim().toLowerCase();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      setErrorMessage("Please enter a valid email address.");
+      return;
+    }
+
+    if (authMode === "signup") {
+      if (!manualName.trim() || manualName.trim().length < 2) {
+        setErrorMessage("Please enter your full name (at least 2 characters).");
+        return;
+      }
+      if (manualPassword.length < 8) {
+        setErrorMessage("Password must be at least 8 characters long.");
+        return;
+      }
+      if (manualPassword !== manualConfirmPassword) {
+        setErrorMessage("Passwords do not match.");
+        return;
+      }
+    } else if (!manualPassword) {
+      setErrorMessage("Please enter your password.");
+      return;
+    }
+
+    setActionLoading(true);
+    try {
+      if (authMode === "signup") {
+        const res = await registerBuyerWithPasswordAction({
+          name: manualName.trim(),
+          email: normalizedEmail,
+          password: manualPassword,
+        });
+
+        if (!res.success || !res.user) {
+          setErrorMessage(res.error || "Could not create account.");
+          return;
+        }
+
+        setAuthenticatedUser(res.user);
+        setBuyerEmail(res.user.email);
+        setBuyerName(res.user.name || "");
+        setDeliveryName((prev) => prev || res.user.name || "");
+
+        if (res.user.role === "WORKER") {
+          toast.success("Welcome back!");
+          setStep("SUCCESS");
+          router.replace("/worker/dashboard");
+          return;
+        }
+        if (res.user.role === "ADMIN") {
+          toast.success("Welcome back!");
+          setStep("SUCCESS");
+          router.replace("/admin/dashboard");
+          return;
+        }
+        if (res.user.role === "SELLER") {
+          toast.success("Account created! Continuing to seller portal.");
+          setStep("SUCCESS");
+          router.replace(
+            res.user.sellerStatus === "APPROVED" ? "/seller/dashboard" : "/seller/verification"
+          );
+          return;
+        }
+
+        toast.success("Account created! Please verify your mobile number to continue.");
+        setStep("MOBILE_NUMBER");
+        return;
+      }
+
+      // Sign In mode
+      const res = await loginUser(normalizedEmail, manualPassword);
+      if (!res.success || !res.user) {
+        setErrorMessage(res.error || "Invalid email or password.");
+        return;
+      }
+
+      setAuthenticatedUser(res.user);
+      setBuyerEmail(res.user.email);
+      setBuyerName(res.user.name || "");
+      setDeliveryName((prev) => prev || res.user.name || "");
+      if (res.user.mobileNumber) setMobileNumber(res.user.mobileNumber);
+      if (res.user.mobileNumberCountryCode) setCountryCode(res.user.mobileNumberCountryCode);
+
+      if (res.user.role === "WORKER") {
+        toast.success("Signed in successfully!");
+        setStep("SUCCESS");
+        router.replace("/worker/dashboard");
+        return;
+      }
+      if (res.user.role === "ADMIN") {
+        toast.success("Signed in successfully!");
+        setStep("SUCCESS");
+        router.replace("/admin/dashboard");
+        return;
+      }
+      if (res.user.role === "SELLER") {
+        toast.success("Signed in successfully!");
+        setStep("SUCCESS");
+        router.replace(
+          res.user.sellerStatus === "APPROVED" ? "/seller/dashboard" : "/seller/verification"
+        );
+        return;
+      }
+
+      // For buyers, inspect onboarding progress
+      const state = await getBuyerAuthState();
+      if (state.step === "COMPLETED") {
+        toast.success("Signed in successfully!");
+        setStep("SUCCESS");
+        router.replace(redirectTarget);
+        return;
+      }
+
+      toast.success("Signed in! Please complete verification to access the marketplace.");
+      if (state.step === "PROFILE_COMPLETION") {
+        setStep("PROFILE_COMPLETION");
+      } else if (state.step === "OTP_VERIFICATION") {
+        setStep("OTP_VERIFICATION");
+      } else {
+        setStep("MOBILE_NUMBER");
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || "Authentication failed. Please try again.");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   // Step 2: Handle Mobile Number Submit
   const handleMobileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -676,9 +821,9 @@ function BuyerLoginContent() {
             {step === "SUCCESS" && "Verification Complete"}
           </h1>
           <p className="text-xs text-slate-500 max-w-sm mx-auto">
-            {step === "GOOGLE_LOGIN" && "Authenticating with Google ensures authentic buyer identities across EarthCentric."}
+            {step === "GOOGLE_LOGIN" && "Sign in with Google or your email & password to access EarthCentric."}
             {step === "MOBILE_NUMBER" && "Enter your active mobile number for order delivery coordination."}
-            {step === "OTP_VERIFICATION" && "Enter the 6-digit OTP code sent to your verified Gmail account."}
+            {step === "OTP_VERIFICATION" && "Enter the 6-digit OTP code sent to your verified email account."}
             {step === "PROFILE_COMPLETION" && "Provide your delivery address to activate full marketplace access and wholesale pricing."}
             {step === "SUCCESS" && "Granting full marketplace access with verified pricing and carbon-neutral checkout."}
           </p>
@@ -690,7 +835,7 @@ function BuyerLoginContent() {
             <span className={`h-6 w-6 rounded-full flex items-center justify-center text-[11px] ${step === "GOOGLE_LOGIN" ? "bg-[#0F6E56] text-white" : "bg-emerald-100 text-[#0F6E56]"}`}>
               {step !== "GOOGLE_LOGIN" ? "✓" : "1"}
             </span>
-            <span className="hidden sm:inline">Google</span>
+            <span className="hidden sm:inline">Account</span>
           </div>
           <div className="h-0.5 w-4 sm:w-6 bg-slate-200" />
           <div className={`flex items-center space-x-1 text-xs font-bold ${step === "MOBILE_NUMBER" ? "text-[#0F6E56]" : ["OTP_VERIFICATION", "PROFILE_COMPLETION", "SUCCESS"].includes(step) ? "text-emerald-700" : "text-slate-400"}`}>
@@ -727,17 +872,17 @@ function BuyerLoginContent() {
           )}
 
           {/* ══════════════════════════════════════════════════════════════
-              STEP 1: GOOGLE SIGN IN
+              STEP 1: GOOGLE OAUTH & MANUAL EMAIL/PASSWORD SIGN IN
              ══════════════════════════════════════════════════════════════ */}
           {step === "GOOGLE_LOGIN" && (
-            <div className="space-y-6">
+            <div className="space-y-5">
               <div className="bg-[#F5F1EA] rounded-2xl p-4 border border-[#E8E2D9] text-left space-y-1.5">
                 <p className="text-xs font-bold text-[#1F3A2E] flex items-center gap-1.5">
                   <Lock className="h-3.5 w-3.5 text-[#0F6E56]" />
-                  <span>Mandatory Authentication Before Marketplace Access</span>
+                  <span>Verified Buyer Access</span>
                 </p>
                 <p className="text-[11px] text-slate-600 leading-relaxed">
-                  To view verified product pricing and access the EarthCentric marketplace, please authenticate using your Google/Gmail account.
+                  Continue with your Google account or sign in manually using your email & password to view verified product pricing and shop the marketplace.
                 </p>
               </div>
 
@@ -774,33 +919,200 @@ function BuyerLoginContent() {
                   </button>
                 </div>
               ) : (
-                <button
-                  type="button"
-                  onClick={handleGoogleOAuth}
-                  disabled={actionLoading || !signInLoaded}
-                  className="w-full flex items-center justify-center space-x-3 py-3.5 px-4 bg-white border border-slate-300 hover:border-slate-400 hover:bg-slate-50 text-slate-800 font-bold text-sm rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50 hover:shadow"
-                >
-                  <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24">
-                    <path
-                      fill="#4285F4"
-                      d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                    />
-                  </svg>
-                  <span>{actionLoading ? "Connecting with Google..." : "Continue with Google"}</span>
-                  <ArrowRight className="h-4 w-4 text-slate-400" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={handleGoogleOAuth}
+                    disabled={actionLoading || !signInLoaded}
+                    className="w-full flex items-center justify-center space-x-3 py-3.5 px-4 bg-white border border-slate-300 hover:border-slate-400 hover:bg-slate-50 text-slate-800 font-bold text-sm rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50 hover:shadow"
+                  >
+                    <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24">
+                      <path
+                        fill="#4285F4"
+                        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
+                      />
+                      <path
+                        fill="#EA4335"
+                        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
+                      />
+                    </svg>
+                    <span>
+                      {actionLoading
+                        ? "Connecting with Google..."
+                        : !signInLoaded
+                          ? "Continue with Google (Loading...)"
+                          : "Continue with Google"}
+                    </span>
+                    <ArrowRight className="h-4 w-4 text-slate-400" />
+                  </button>
+
+                  {/* Divider */}
+                  <div className="relative flex items-center py-1">
+                    <div className="flex-grow border-t border-slate-200" />
+                    <span className="shrink mx-3 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      or continue with email
+                    </span>
+                    <div className="flex-grow border-t border-slate-200" />
+                  </div>
+
+                  {/* Manual Login / Create Account Toggle */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode("login");
+                        setErrorMessage(null);
+                      }}
+                      className={`py-2 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                        authMode === "login"
+                          ? "bg-white text-[#0F6E56] shadow-sm"
+                          : "text-slate-500 hover:text-slate-800"
+                      }`}
+                    >
+                      Sign In
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode("signup");
+                        setErrorMessage(null);
+                      }}
+                      className={`py-2 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                        authMode === "signup"
+                          ? "bg-white text-[#0F6E56] shadow-sm"
+                          : "text-slate-500 hover:text-slate-800"
+                      }`}
+                    >
+                      Create Account
+                    </button>
+                  </div>
+
+                  {/* Manual Email + Password Form */}
+                  <form onSubmit={handleManualAuthSubmit} className="space-y-3.5 text-left">
+                    {authMode === "signup" && (
+                      <div>
+                        <label htmlFor="manual-name-input" className="block text-xs font-bold text-slate-700 mb-1">
+                          Full Name <span className="text-red-500">*</span>
+                        </label>
+                        <div className="relative">
+                          <User className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                          <input
+                            id="manual-name-input"
+                            type="text"
+                            value={manualName}
+                            onChange={(e) => setManualName(e.target.value)}
+                            placeholder="Enter your full name"
+                            required
+                            className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-9 pr-3.5 py-2.5 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-[#0F6E56] focus:bg-white"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <label htmlFor="manual-email-input" className="block text-xs font-bold text-slate-700 mb-1">
+                        Email Address <span className="text-red-500">*</span>
+                      </label>
+                      <div className="relative">
+                        <Mail className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                        <input
+                          id="manual-email-input"
+                          type="email"
+                          value={manualEmail}
+                          onChange={(e) => setManualEmail(e.target.value)}
+                          placeholder="you@example.com"
+                          autoComplete="email"
+                          required
+                          className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-9 pr-3.5 py-2.5 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-[#0F6E56] focus:bg-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label htmlFor="manual-password-input" className="block text-xs font-bold text-slate-700">
+                          Password <span className="text-red-500">*</span>
+                        </label>
+                        {authMode === "login" && (
+                          <Link
+                            href="/auth/forgot-password"
+                            className="text-[11px] font-semibold text-[#0F6E56] hover:underline"
+                          >
+                            Forgot password?
+                          </Link>
+                        )}
+                      </div>
+                      <div className="relative">
+                        <Lock className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                        <input
+                          id="manual-password-input"
+                          type={showPassword ? "text" : "password"}
+                          value={manualPassword}
+                          onChange={(e) => setManualPassword(e.target.value)}
+                          placeholder={authMode === "signup" ? "Minimum 8 characters" : "Enter your password"}
+                          autoComplete={authMode === "signup" ? "new-password" : "current-password"}
+                          required
+                          className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-9 pr-10 py-2.5 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-[#0F6E56] focus:bg-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((prev) => !prev)}
+                          aria-label={showPassword ? "Hide password" : "Show password"}
+                          className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer border-none bg-transparent"
+                        >
+                          {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {authMode === "signup" && (
+                      <div>
+                        <label htmlFor="manual-confirm-password-input" className="block text-xs font-bold text-slate-700 mb-1">
+                          Confirm Password <span className="text-red-500">*</span>
+                        </label>
+                        <div className="relative">
+                          <Lock className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                          <input
+                            id="manual-confirm-password-input"
+                            type={showPassword ? "text" : "password"}
+                            value={manualConfirmPassword}
+                            onChange={(e) => setManualConfirmPassword(e.target.value)}
+                            placeholder="Re-enter your password"
+                            autoComplete="new-password"
+                            required
+                            className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-9 pr-3.5 py-2.5 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-[#0F6E56] focus:bg-white"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={actionLoading}
+                      className="w-full flex items-center justify-center space-x-2 py-3 px-4 bg-[#0F6E56] hover:bg-[#0c5a46] text-white font-bold text-xs rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50 mt-1"
+                    >
+                      {actionLoading ? (
+                        <>
+                          <RefreshCw className="h-4 w-4 animate-spin" />
+                          <span>{authMode === "signup" ? "Creating Account..." : "Signing In..."}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>{authMode === "signup" ? "Create Account & Continue" : "Sign In with Email"}</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </>
+                      )}
+                    </button>
+                  </form>
+                </>
               )}
 
               <div className="pt-2 text-center">
@@ -827,7 +1139,7 @@ function BuyerLoginContent() {
                     {buyerName ? buyerName.charAt(0).toUpperCase() : "G"}
                   </div>
                   <div className="min-w-0">
-                    <p className="text-[10px] uppercase font-bold text-slate-400">Google Account</p>
+                    <p className="text-[10px] uppercase font-bold text-slate-400">Signed In Account</p>
                     <p className="text-xs font-bold text-slate-800 truncate">{buyerEmail}</p>
                   </div>
                 </div>
@@ -874,7 +1186,7 @@ function BuyerLoginContent() {
                   />
                 </div>
                 <p className="text-[10px] text-slate-400">
-                  Default is India (+91). We will send a 6-digit verification code to your verified Gmail account.
+                  Default is India (+91). We will send a 6-digit verification code to your verified email account.
                 </p>
               </div>
 
@@ -903,7 +1215,7 @@ function BuyerLoginContent() {
                   onClick={handleSignOut}
                   className="text-xs font-semibold text-slate-400 hover:text-slate-600 border-none bg-transparent cursor-pointer"
                 >
-                  Use a different Google account
+                  Use a different account
                 </button>
               </div>
             </form>
@@ -918,7 +1230,7 @@ function BuyerLoginContent() {
               <div className="p-3.5 bg-emerald-50/60 border border-emerald-100 rounded-2xl space-y-1">
                 <div className="flex items-center space-x-1.5 text-xs font-bold text-[#0F6E56]">
                   <Mail className="h-4 w-4" />
-                  <span>Check Your Gmail Inbox</span>
+                  <span>Check Your Email Inbox</span>
                 </div>
                 <p className="text-[11px] text-slate-600 leading-snug">
                   We sent a 6-digit OTP code to:

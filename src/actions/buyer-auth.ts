@@ -1,10 +1,12 @@
 "use server";
 
 import crypto from "crypto";
+import bcrypt from "bcryptjs";
 import db from "@/lib/db";
 import { getVerifiedClerkIdentity } from "@/lib/clerk-identity";
 import { verifyAuthenticatedUser } from "@/lib/auth-server";
 import { sendEmailWithSendGrid, buildBuyerOtpEmailHtml } from "@/lib/sendgrid";
+import { sendWelcomeEmail } from "@/lib/email";
 import { setEarthcentricSessionCookie } from "@/lib/session";
 import { isSuperAdminEmail, isConfiguredSellerEmail, isWorkerEmail } from "@/lib/account-roles";
 
@@ -474,6 +476,121 @@ export async function initiateBuyerGoogleEmailAuth(email: string): Promise<{
   } catch (err: any) {
     console.error("initiateBuyerGoogleEmailAuth error:", err);
     return { success: false, error: "Failed to initialize authentication." };
+  }
+}
+
+/**
+ * Manual Sign-Up with Name, Email & Password.
+ * Creates the user account with a bcrypt-hashed password, establishes the
+ * earthcentric_session cookie, and returns the next verification step
+ * (MOBILE_NUMBER -> OTP_VERIFICATION -> PROFILE_COMPLETION for buyers).
+ */
+export async function registerBuyerWithPasswordAction(data: {
+  name: string;
+  email: string;
+  password: string;
+}): Promise<{
+  success: boolean;
+  error?: string;
+  step?: "MOBILE_NUMBER" | "COMPLETED";
+  user?: any;
+}> {
+  try {
+    const cleanName = (data.name || "").trim();
+    const normalizedEmail = (data.email || "").trim().toLowerCase();
+    const password = data.password || "";
+
+    if (!cleanName || cleanName.length < 2) {
+      return { success: false, error: "Please enter your full name (at least 2 characters)." };
+    }
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return { success: false, error: "Please enter a valid email address." };
+    }
+    if (password.length < 8) {
+      return { success: false, error: "Password must be at least 8 characters long." };
+    }
+
+    const existing = await db.user.findUnique({
+      where: { email: normalizedEmail },
+      include: { seller: true },
+    });
+
+    if (existing) {
+      if (existing.password) {
+        return {
+          success: false,
+          error: "An account with this email already exists. Please sign in with your password.",
+        };
+      }
+      return {
+        success: false,
+        error: "This email is already registered with Google. Please click Continue with Google or use Forgot Password to set a password.",
+      };
+    }
+
+    const isSuperAdmin = isSuperAdminEmail(normalizedEmail);
+    const isWorker = isWorkerEmail(normalizedEmail);
+    const isConfiguredSeller = isConfiguredSellerEmail(normalizedEmail);
+    const targetRole = isSuperAdmin
+      ? "ADMIN"
+      : isWorker
+        ? "WORKER"
+        : isConfiguredSeller
+          ? "SELLER"
+          : "BUYER";
+    const isExempt = targetRole === "ADMIN" || targetRole === "WORKER" || targetRole === "SELLER";
+
+    const hashedPassword = await bcrypt.hash(password, 12);
+    const userId = crypto.randomUUID();
+
+    const user = await db.user.create({
+      data: {
+        id: userId,
+        name: cleanName,
+        email: normalizedEmail,
+        password: hashedPassword,
+        role: targetRole,
+        mobileNumberSubmitted: isExempt,
+        buyerOnboardingCompleted: isExempt,
+        emailVerified: isExempt ? new Date() : null,
+      },
+      include: { seller: true },
+    });
+
+    await setEarthcentricSessionCookie({
+      id: user.id,
+      role: user.role,
+      sellerStatus: user.seller?.verificationStatus,
+      buyerOnboardingCompleted: isExempt,
+      mobileNumberSubmitted: isExempt,
+    });
+
+    sendWelcomeEmail(user.email, user.name || cleanName).catch((err) =>
+      console.error("Failed to send welcome email:", err)
+    );
+
+    return {
+      success: true,
+      step: isExempt ? "COMPLETED" : "MOBILE_NUMBER",
+      user: {
+        id: user.id,
+        name: user.name || "",
+        email: user.email,
+        phone: null,
+        mobileNumber: null,
+        mobileNumberCountryCode: "+91",
+        mobileNumberSubmitted: isExempt,
+        buyerOnboardingCompleted: isExempt,
+        role: user.role,
+        sellerStatus: user.seller?.verificationStatus,
+        sellerId: user.seller?.id,
+        badges: user.seller?.badges || [],
+        isNewUser: true,
+      },
+    };
+  } catch (err: any) {
+    console.error("registerBuyerWithPasswordAction error:", err);
+    return { success: false, error: "Could not create account. Please try again." };
   }
 }
 

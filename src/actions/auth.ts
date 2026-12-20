@@ -17,12 +17,16 @@ function hashPassword(password: string): string {
 
 export async function loginUser(email: string, password?: string): Promise<{ success: boolean; user?: any; error?: string }> {
   try {
+    const normalizedEmail = (email || "").trim().toLowerCase();
+    if (!normalizedEmail) {
+      return { success: false, error: "Email is required" };
+    }
     if (!password) {
       return { success: false, error: "Password is required" };
     }
 
     const user = await db.user.findUnique({
-      where: { email: email.toLowerCase() },
+      where: { email: normalizedEmail },
       include: { seller: true }
     });
 
@@ -61,27 +65,51 @@ export async function loginUser(email: string, password?: string): Promise<{ suc
         return { success: false, error: "Invalid email or password" };
       }
     } else {
-      return { success: false, error: "Credentials login not set for this account" };
+      return { success: false, error: "Password login is not set for this account. Please click Continue with Google or use Forgot Password." };
     }
 
+    const isSuperAdmin = isSuperAdminEmail(user.email);
+    const isWorker = isWorkerEmail(user.email);
+    const isConfiguredSeller = isConfiguredSellerEmail(user.email);
+    const effectiveRole = isSuperAdmin
+      ? "ADMIN"
+      : user.role === "ADMIN"
+        ? "ADMIN"
+        : user.role === "WORKER" || isWorker
+          ? "WORKER"
+          : user.seller || isConfiguredSeller
+            ? "SELLER"
+            : user.role;
+    const isExempt = effectiveRole === "ADMIN" || effectiveRole === "WORKER" || effectiveRole === "SELLER";
+    const buyerOnboardingCompleted = isExempt || Boolean(user.buyerOnboardingCompleted);
+    const mobileNumberSubmitted = isExempt || Boolean(user.mobileNumberSubmitted);
 
-    
     const finalUser = {
       id: user.id,
       name: user.name || "",
       email: user.email,
-      phone: user.phone || null,
-      role: user.role,
+      phone: user.phone || user.mobileNumber || null,
+      mobileNumber: user.mobileNumber || null,
+      mobileNumberCountryCode: user.mobileNumberCountryCode || "+91",
+      mobileNumberSubmitted,
+      buyerOnboardingCompleted,
+      buyerVerifiedAt: user.buyerVerifiedAt || null,
+      role: effectiveRole,
       sellerStatus: user.seller?.verificationStatus,
       sellerId: user.seller?.id,
       badges: user.seller?.badges || [],
+      gstStatus: (user as any).gstStatus || "NOT_SUBMITTED",
+      gstin: (user as any).gstin || null,
+      gstBusinessName: (user as any).gstBusinessName || null,
       isNewUser: false,
     };
     
     await setEarthcentricSessionCookie({
       id: user.id,
-      role: user.role,
+      role: effectiveRole,
       sellerStatus: user.seller?.verificationStatus,
+      buyerOnboardingCompleted,
+      mobileNumberSubmitted,
     });
 
     return {
@@ -91,6 +119,79 @@ export async function loginUser(email: string, password?: string): Promise<{ suc
   } catch (error) {
     console.error("Login server action failed:", error);
     return { success: false, error: "An unexpected error occurred during login." };
+  }
+}
+
+export async function getSessionUser(): Promise<{ success: boolean; user?: any }> {
+  try {
+    const authUser = await verifyAuthenticatedUser();
+    if (!authUser.authorized || !authUser.userId) {
+      return { success: false };
+    }
+
+    if (process.env.NODE_ENV !== "production" && (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes("mock"))) {
+      return {
+        success: true,
+        user: {
+          id: authUser.userId,
+          name: authUser.email?.split("@")[0] || "User",
+          email: authUser.email || "",
+          role: authUser.role || "BUYER",
+          sellerId: authUser.sellerId,
+          buyerOnboardingCompleted: true,
+          mobileNumberSubmitted: true,
+        },
+      };
+    }
+
+    const user = await db.user.findUnique({
+      where: { id: authUser.userId },
+      include: { seller: true },
+    });
+
+    if (!user) {
+      return { success: false };
+    }
+
+    const isSuperAdmin = isSuperAdminEmail(user.email);
+    const isWorker = isWorkerEmail(user.email);
+    const isConfiguredSeller = isConfiguredSellerEmail(user.email);
+    const effectiveRole = isSuperAdmin
+      ? "ADMIN"
+      : user.role === "ADMIN"
+        ? "ADMIN"
+        : user.role === "WORKER" || isWorker
+          ? "WORKER"
+          : user.seller || isConfiguredSeller
+            ? "SELLER"
+            : user.role;
+    const isExempt = effectiveRole === "ADMIN" || effectiveRole === "WORKER" || effectiveRole === "SELLER";
+
+    return {
+      success: true,
+      user: {
+        id: user.id,
+        name: user.name || "",
+        email: user.email,
+        phone: user.phone || user.mobileNumber || null,
+        mobileNumber: user.mobileNumber || null,
+        mobileNumberCountryCode: user.mobileNumberCountryCode || "+91",
+        mobileNumberSubmitted: isExempt || Boolean(user.mobileNumberSubmitted),
+        buyerOnboardingCompleted: isExempt || Boolean(user.buyerOnboardingCompleted),
+        buyerVerifiedAt: user.buyerVerifiedAt || null,
+        role: effectiveRole,
+        sellerStatus: user.seller?.verificationStatus,
+        sellerId: user.seller?.id,
+        badges: user.seller?.badges || [],
+        gstStatus: (user as any).gstStatus || "NOT_SUBMITTED",
+        gstin: (user as any).gstin || null,
+        gstBusinessName: (user as any).gstBusinessName || null,
+        isNewUser: false,
+      },
+    };
+  } catch (error) {
+    console.error("getSessionUser failed:", error);
+    return { success: false };
   }
 }
 

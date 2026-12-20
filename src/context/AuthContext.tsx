@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { syncUserInDb, loginUser, signupUser, logoutUser, setSellerSessionCookie } from "@/actions/auth";
+import { syncUserInDb, loginUser, signupUser, logoutUser, setSellerSessionCookie, getSessionUser } from "@/actions/auth";
 import { toast } from "sonner";
 import { useUser, useAuth as useClerkAuth } from "@clerk/nextjs";
 
@@ -37,6 +37,7 @@ interface AuthContextType {
   switchRole: (role: Role) => void | Promise<void>;
   updateSellerStatus: (status: "PENDING" | "APPROVED" | "REJECTED", badges?: string[]) => void;
   updateUser: (data: Partial<User>) => void;
+  setAuthenticatedUser: (user: User | null) => void;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -80,6 +81,28 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const { user: clerkUser, isLoaded: clerkLoaded, isSignedIn } = useUser();
   const { signOut } = useClerkAuth();
 
+  // Immediately hydrate from any active server-side session cookie (supports manual email/password login)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      if (isSignedIn) return;
+      try {
+        const sessionRes = await getSessionUser();
+        if (cancelled) return;
+        if (sessionRes.success && sessionRes.user) {
+          setUser(sessionRes.user);
+          if (typeof window !== "undefined") {
+            localStorage.setItem("earthcentric_user", JSON.stringify(sessionRes.user));
+          }
+          setIsLoading(false);
+        }
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isSignedIn]);
+
   // Keep Clerk identity, the database profile, and the role session in sync.
   useEffect(() => {
     if (!clerkLoaded) return;
@@ -91,24 +114,28 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       if (cancelled) return;
 
       if (!isSignedIn || !clerkUser) {
-        // If there's an active local session (e.g. from credentials login), preserve it
-        if (typeof window !== "undefined") {
-          const saved = localStorage.getItem("earthcentric_user");
-          if (saved) {
-            try {
-              const parsed = JSON.parse(saved);
-              setUser(parsed);
-              setIsLoading(false);
-              return;
-            } catch (e) {
-              // Ignore parse error and proceed to clear
+        // Check active server-side session cookie (e.g. from manual email/password login)
+        try {
+          const sessionRes = await getSessionUser();
+          if (cancelled) return;
+          if (sessionRes.success && sessionRes.user) {
+            setUser(sessionRes.user);
+            if (typeof window !== "undefined") {
+              localStorage.setItem("earthcentric_user", JSON.stringify(sessionRes.user));
             }
+            setIsLoading(false);
+            return;
           }
+        } catch (err) {
+          console.error("Error checking server session:", err);
         }
+
+        // Preserve cached local session only if server check failed transiently? No — if server says no session, clear state.
         setUser(null);
         setIsLoading(false);
-        localStorage.removeItem("earthcentric_user");
-        logoutUser().catch(console.error);
+        if (typeof window !== "undefined") {
+          localStorage.removeItem("earthcentric_user");
+        }
         return;
       }
 
@@ -318,6 +345,20 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     });
   };
 
+  const setAuthenticatedUser = (nextUser: User | null) => {
+    setUser(nextUser);
+    setIsLoading(false);
+    if (typeof window !== "undefined") {
+      try {
+        if (nextUser) {
+          localStorage.setItem("earthcentric_user", JSON.stringify(nextUser));
+        } else {
+          localStorage.removeItem("earthcentric_user");
+        }
+      } catch {}
+    }
+  };
+
   return (
     <AuthContext.Provider
       value={{
@@ -329,6 +370,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         switchRole,
         updateSellerStatus,
         updateUser,
+        setAuthenticatedUser,
       }}
     >
       {children}
